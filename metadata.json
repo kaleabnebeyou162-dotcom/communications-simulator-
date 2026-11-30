@@ -1,0 +1,6 @@
+{
+  "name": "CommLab DSP — Analog Communications & Signal Simulator",
+  "description": "Interactive browser-based DSP simulator for exploring signal transformations, AM/DSB-SC/SSB/FM modulation, superheterodyne receivers, AWGN SNR, link budgets, and audio/video channel processing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
