@@ -53,16 +53,22 @@ export function generateAwgn(length: number, variance: number, seed = 1337): Flo
   return noise;
 }
 
+import { AUDIO_BW, FS } from './types';
+
 /**
  * Applies linear channel attenuation (dB) and Additive White Gaussian Noise (AWGN).
- * Channel SNR is defined over the full simulation Nyquist bandwidth (0 to fs/2 = 100 kHz).
+ * Channel SNR_C = P_rx / (N_0 * W) is explicitly defined over the message bandwidth W (default 5 kHz),
+ * so total AWGN variance across the discrete Nyquist band [0, fs/2] is:
+ *   sigma_n^2 = N_0 * (fs/2) = (P_rx / 10^(SNR_C/10)) * ((fs/2) / W).
  */
 export function applyChannel(
   txSignal: Float64Array,
   attenuationDb: number,
   awgnEnabled: boolean,
-  snrDb: number,
-  seed = 2026
+  snrCDb: number,
+  seed = 2026,
+  msgBwHz = AUDIO_BW,
+  fs = FS
 ): ChannelOutput {
   const n = txSignal.length;
   const attenuationGain = Math.pow(10, -attenuationDb / 20);
@@ -87,7 +93,9 @@ export function applyChannel(
     };
   }
 
-  const targetNoisePower = signalPowerRxW / Math.pow(10, snrDb / 10);
+  const nyquistBw = fs * 0.5;
+  const bwScale = nyquistBw / Math.max(msgBwHz, 1);
+  const targetNoisePower = (signalPowerRxW / Math.pow(10, snrCDb / 10)) * bwScale;
   const noise = generateAwgn(n, targetNoisePower, seed);
   const received = new Float64Array(n);
   let noiseSumSq = 0;

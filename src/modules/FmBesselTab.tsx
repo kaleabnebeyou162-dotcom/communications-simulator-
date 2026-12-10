@@ -90,21 +90,24 @@ export const FmBesselTab: React.FC = () => {
   }, [beta, fmHz, fcKhz]);
 
   const spanHalfKhz = Math.max(15, (data.carsonBwHz / 1000) * 0.75);
+  const fmKhz = fmHz / 1000;
 
   return (
     <div className="flex flex-col gap-5">
       {/* 1. HERO SCOPE */}
       <Plot
         hero
-        title="Primary Scope: FM Spectrum with Carson's Bandwidth Bounds"
-        subtitle={`fc = ${fcKhz} kHz · fm = ${(fmHz / 1000).toFixed(1)} kHz · β = ${beta.toFixed(2)}`}
+        title="Primary Scope: FM Spectrum with Carson's Bandwidth & Bessel Sideband Bounds"
+        subtitle={`fc = ${fcKhz} kHz · fm = ${fmKhz.toFixed(1)} kHz · β = ${beta.toFixed(2)}`}
         xLabel="Frequency (kHz)"
         yLabel="Magnitude (dBV)"
         xRange={[Math.max(0, fcKhz - spanHalfKhz), Math.min(100, fcKhz + spanHalfKhz)]}
         yRange={[-90, 5]}
         markers={[
           { x: fcKhz - data.carsonBwHz / 2000, label: '-Bc/2', color: '#D97706' },
+          { x: fcKhz - fmKhz, label: 'fc−fm', color: '#64748B' },
           { x: fcKhz, label: 'fc', color: '#0284C7' },
+          { x: fcKhz + fmKhz, label: 'fc+fm', color: '#64748B' },
           { x: fcKhz + data.carsonBwHz / 2000, label: '+Bc/2', color: '#D97706' },
         ]}
         series={[
@@ -118,7 +121,7 @@ export const FmBesselTab: React.FC = () => {
           label="Peak Deviation (Δf)"
           measured={(data.peakDevHz / 1000).toFixed(2)}
           unit="kHz"
-          note="β · fm"
+          theory={`${((beta * fmHz) / 1000).toFixed(2)} kHz (β·fm)`}
         />
         <ReadoutCard
           label="Measured 99% BW"

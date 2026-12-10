@@ -39,13 +39,13 @@ import { computeSpectrum, hilbertTransform } from './fft';
 import { computeAllMetrics } from './metrics';
 import {
   demodulateSignal,
+  getIfNoiseBandwidthHz,
   getMessageBandwidthHz,
-  getTransmissionBandwidthHz,
   modulateSignal,
 } from './modulation';
 import { resampleSignal } from './resample';
 import { generateMessageSignal } from './signals';
-import { FS, N_SAMPLES, SimParams, SimResult } from './types';
+import { AUDIO_BW, FS, N_SAMPLES, SimParams, SimResult } from './types';
 
 export * from './types';
 export * from './fft';
@@ -70,6 +70,7 @@ export const DEFAULT_SIM_PARAMS: SimParams = {
   phaseErrorDeg: 0,
   freqErrorHz: 0,
   preEmphasisEnabled: false,
+  emphasisTauUs: 75,
 
   attenuationDb: 0,
   awgnEnabled: true,
@@ -109,6 +110,7 @@ export function runSimulationFrame(
       modIndex: params.modIndex,
       freqDeviationHz: params.freqDeviationHz,
       preEmphasisEnabled: params.preEmphasisEnabled,
+      emphasisTauUs: params.emphasisTauUs,
     },
     msgBwHz
   );
@@ -118,7 +120,9 @@ export function runSimulationFrame(
     params.attenuationDb,
     params.awgnEnabled,
     params.snrDb,
-    noiseSeed
+    noiseSeed,
+    AUDIO_BW,
+    FS
   );
 
   let maxTxMsg = 0;
@@ -127,10 +131,10 @@ export function runSimulationFrame(
     if (a > maxTxMsg) maxTxMsg = a;
   }
 
-  const ifBandwidthHz = getTransmissionBandwidthHz(
+  const ifBandwidthHz = getIfNoiseBandwidthHz(
     params.modulation,
-    msgBwHz,
-    params.freqDeviationHz * maxTxMsg
+    params.freqDeviationHz * maxTxMsg,
+    AUDIO_BW
   );
 
   const demodOpts = {
@@ -143,6 +147,7 @@ export function runSimulationFrame(
     freqErrorHz: params.freqErrorHz,
     ifBandwidthHz,
     preEmphasisEnabled: params.preEmphasisEnabled,
+    emphasisTauUs: params.emphasisTauUs,
     attenuationGain: chanOut.attenuationGain,
   };
 
@@ -217,10 +222,10 @@ export async function processAudioThroughSystem(
   const recovered200k = new Float64Array(totalLen);
   const cleanRecovered200k = new Float64Array(totalLen);
 
-  const ifBandwidthHz = getTransmissionBandwidthHz(
+  const ifBandwidthHz = getIfNoiseBandwidthHz(
     params.modulation,
-    5000,
-    params.freqDeviationHz
+    params.freqDeviationHz,
+    AUDIO_BW
   );
 
   let pos = 0;
@@ -241,8 +246,9 @@ export async function processAudioThroughSystem(
         modIndex: params.modIndex,
         freqDeviationHz: params.freqDeviationHz,
         preEmphasisEnabled: params.preEmphasisEnabled,
+        emphasisTauUs: params.emphasisTauUs,
       },
-      5000
+      AUDIO_BW
     );
 
     const chanOut = applyChannel(
@@ -250,7 +256,9 @@ export async function processAudioThroughSystem(
       params.attenuationDb,
       params.awgnEnabled,
       params.snrDb,
-      5000 + chunkIdx * 97
+      5000 + chunkIdx * 97,
+      AUDIO_BW,
+      FS
     );
 
     const demodOpts = {
@@ -263,6 +271,7 @@ export async function processAudioThroughSystem(
       freqErrorHz: params.freqErrorHz,
       ifBandwidthHz,
       preEmphasisEnabled: params.preEmphasisEnabled,
+      emphasisTauUs: params.emphasisTauUs,
       attenuationGain: chanOut.attenuationGain,
     };
 

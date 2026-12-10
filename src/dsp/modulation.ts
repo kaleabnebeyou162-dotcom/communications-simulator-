@@ -15,6 +15,7 @@ export interface ModulateOptions {
   modIndex: number; // AM ka / modulation index
   freqDeviationHz: number; // FM kf (Hz/V)
   preEmphasisEnabled?: boolean;
+  emphasisTauUs?: number;
 }
 
 export interface ModulateOutput {
@@ -49,6 +50,26 @@ export function getTransmissionBandwidthHz(
 }
 
 /**
+ * Explicit IF / RF noise bandwidth B_T based on the receiver baseband noise bandwidth W = 5 kHz:
+ * - AM / DSB-SC: B_T = 2W
+ * - SSB: B_T = W
+ * - FM: Carson's rule B_T = 2 * (delta_f_peak + W)
+ */
+export function getIfNoiseBandwidthHz(
+  modulation: ModulationScheme,
+  freqDeviationPeakHz: number,
+  msgNoiseBwW = AUDIO_BW
+): number {
+  if (modulation === 'ssb_usb' || modulation === 'ssb_lsb') {
+    return msgNoiseBwW;
+  }
+  if (modulation === 'fm') {
+    return 2 * (freqDeviationPeakHz + msgNoiseBwW);
+  }
+  return 2 * msgNoiseBwW;
+}
+
+/**
  * Modulates a baseband message m(t) using AM (DSB-LC), DSB-SC, SSB (USB/LSB), or FM.
  */
 export function modulateSignal(
@@ -63,7 +84,8 @@ export function modulateSignal(
 
   let txMessage = message;
   if (opts.modulation === 'fm' && opts.preEmphasisEnabled) {
-    txMessage = applyPreEmphasis(message, fs);
+    const tauSec = (opts.emphasisTauUs ?? 75) * 1e-6;
+    txMessage = applyPreEmphasis(message, fs, tauSec);
   }
 
   const fc = opts.carrierFreqHz;
@@ -150,7 +172,9 @@ export interface DemodulateOptions {
   freqErrorHz: number;
   ifBandwidthHz: number;
   preEmphasisEnabled?: boolean;
+  emphasisTauUs?: number;
   attenuationGain?: number;
+  normalizeAmByIndex?: boolean;
 }
 
 export interface DemodulateOutput {
@@ -162,9 +186,9 @@ export interface DemodulateOutput {
 
 /**
  * Demodulates the received signal through:
- * 1) Receiver IF bandpass filter centered at fc (or offset for SSB)
+ * 1) Sharp 1025-tap zero-phase IF bandpass filter over B_T (2W for AM/DSB-SC, W for SSB, Carson for FM)
  * 2) Envelope detector, Coherent product detector, or FM discriminator
- * 3) Audio 5 kHz LPF (+ optional 75 us de-emphasis for FM)
+ * 3) Sharp 1025-tap zero-phase audio W = 5 kHz LPF (+ optional de-emphasis for FM)
  */
 export function demodulateSignal(
   received: Float64Array,
@@ -173,34 +197,37 @@ export function demodulateSignal(
 ): DemodulateOutput {
   const n = received.length;
   const fc = opts.carrierFreqHz;
-  const halfBw = Math.max(2000, opts.ifBandwidthHz * 0.5);
 
-  let ifLowHz = fc - halfBw;
-  let ifHighHz = fc + halfBw;
+  let ifLowHz = fc - opts.ifBandwidthHz * 0.5;
+  let ifHighHz = fc + opts.ifBandwidthHz * 0.5;
   if (opts.modulation === 'ssb_usb') {
-    ifLowHz = fc - 600;
-    ifHighHz = fc + Math.max(3000, opts.ifBandwidthHz + 600);
+    // Passband [fc - 150, fc + B_T - 150] preserves low tones down to 200 Hz with exact width B_T = W
+    ifLowHz = fc - 150;
+    ifHighHz = fc + Math.max(1000, opts.ifBandwidthHz) - 150;
   } else if (opts.modulation === 'ssb_lsb') {
-    ifLowHz = fc - Math.max(3000, opts.ifBandwidthHz + 600);
-    ifHighHz = fc + 600;
+    ifLowHz = fc - Math.max(1000, opts.ifBandwidthHz) + 150;
+    ifHighHz = fc + 150;
   }
 
-  ifLowHz = Math.max(1000, ifLowHz);
-  ifHighHz = Math.min(fs * 0.48, ifHighHz);
+  ifLowHz = Math.max(500, ifLowHz);
+  ifHighHz = Math.min(fs * 0.485, ifHighHz);
 
-  const bpCoeffs = designSincBandpass(ifLowHz, ifHighHz, fs, 161);
+  const bpCoeffs = designSincBandpass(ifLowHz, ifHighHz, fs, 3073);
   const ifFiltered = applyFirZeroPhase(received, bpCoeffs);
 
-  const gainComp = opts.attenuationGain && opts.attenuationGain > 1e-6 ? 1 / opts.attenuationGain : 1;
-  const audioLpf = designSincLowpass(AUDIO_BW, fs, 129);
+  const gainComp =
+    opts.attenuationGain && opts.attenuationGain > 1e-6 ? 1 / opts.attenuationGain : 1;
+  const audioLpf = designSincLowpass(AUDIO_BW, fs, 3073);
   const rawDemod = new Float64Array(n);
+  const normalizeAm = opts.normalizeAmByIndex ?? true;
 
   if (opts.receiverType === 'envelope') {
     const hilb = hilbertTransform(ifFiltered, fs);
     const ka = Math.max(opts.modIndex, 0.05);
     if (opts.modulation === 'am') {
       for (let i = 0; i < n; i++) {
-        rawDemod[i] = (hilb.envelope[i] * gainComp - 1.0) / ka;
+        const acEnv = hilb.envelope[i] * gainComp - 1.0;
+        rawDemod[i] = normalizeAm ? acEnv / ka : acEnv;
       }
     } else {
       for (let i = 0; i < n; i++) {
@@ -225,16 +252,19 @@ export function demodulateSignal(
     const base = applyFirZeroPhase(mixed, audioLpf);
     if (opts.modulation === 'am') {
       const ka = Math.max(opts.modIndex, 0.05);
-      // Remove DC carrier term: when freqError == 0, DC is cos(phaseErrRad).
-      // Subtract 1*cos(phaseErrRad) or mean so residual beat remains visible if freqError != 0!
-      const dcRef = Math.abs(opts.freqErrorHz) < 1e-3 ? Math.cos(phaseErrRad) : 0;
-      for (let i = 0; i < n; i++) {
-        base[i] = (base[i] - dcRef) / ka;
+      // Remove carrier DC component cos(phaseErrRad) when freqError == 0, else mean
+      let dcRef = 0;
+      if (Math.abs(opts.freqErrorHz) < 1e-3) {
+        dcRef = Math.cos(phaseErrRad);
+      } else {
+        let sum = 0;
+        for (let i = 0; i < n; i++) sum += base[i];
+        dcRef = sum / (n || 1);
       }
-    } else if (opts.modulation === 'ssb_usb' || opts.modulation === 'ssb_lsb') {
-      // SSB modulated signal has amplitude 0.5 per sideband relative to DSB-SC?
-      // Wait: s(t) = m(t)cos(wc t) - m_hat(t)sin(wc t).
-      // Multiply by 2*cos(wc t) -> m(t)[1 + cos(2wc t)] - m_hat(t)sin(2wc t) -> LPF gives m(t) with gain 1!
+      for (let i = 0; i < n; i++) {
+        const ac = base[i] - dcRef;
+        base[i] = normalizeAm ? ac / ka : ac;
+      }
     }
     return { ifFiltered, demodulated: base, ifLowHz, ifHighHz };
   }
@@ -244,7 +274,6 @@ export function demodulateSignal(
   const re = hilb.real;
   const im = hilb.imag;
   const kf = Math.max(opts.freqDeviationHz, 1);
-  const scale = fs / (2 * Math.PI * kf);
 
   for (let i = 1; i < n; i++) {
     const cross = im[i] * re[i - 1] - re[i] * im[i - 1];
@@ -254,11 +283,11 @@ export function demodulateSignal(
     rawDemod[i] = (instFreq - fc) / kf;
   }
   rawDemod[0] = rawDemod[1] ?? 0;
-  void scale;
 
   let demodulated = applyFirZeroPhase(rawDemod, audioLpf);
   if (opts.preEmphasisEnabled) {
-    demodulated = applyDeEmphasis(demodulated, fs);
+    const tauSec = (opts.emphasisTauUs ?? 75) * 1e-6;
+    demodulated = applyDeEmphasis(demodulated, fs, tauSec);
   }
   return { ifFiltered, demodulated, ifLowHz, ifHighHz };
 }

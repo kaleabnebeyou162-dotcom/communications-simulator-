@@ -1,11 +1,24 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { useSimulation } from '../state/SimulationContext';
 import { Plot } from '../components/Plot';
-import { ParameterSlider, ReadoutCard } from '../components/Controls';
+import { ParameterSlider, ReadoutCard, SegmentedControl, ToggleSwitch } from '../components/Controls';
 
 const SPEED_OF_LIGHT = 299_792_458;
 const BOLTZMANN_K = 1.380649e-23;
 const T0_KELVIN = 290;
+
+interface RfStage {
+  name: string;
+  gainDb: number;
+  nfDb: number;
+}
+
+const DEFAULT_STAGES: RfStage[] = [
+  { name: 'Stage 1: LNA', gainDb: 18, nfDb: 1.4 },
+  { name: 'Stage 2: Mixer', gainDb: -6, nfDb: 7.0 },
+  { name: 'Stage 3: IF Amp', gainDb: 25, nfDb: 4.0 },
+  { name: 'Stage 4: Post Amp', gainDb: 10, nfDb: 6.0 },
+];
 
 export const LinkBudgetTab: React.FC = () => {
   const { resetCounter } = useSimulation();
@@ -15,8 +28,14 @@ export const LinkBudgetTab: React.FC = () => {
   const [distanceKm, setDistanceKm] = useState<number>(25);
   const [freqMhz, setFreqMhz] = useState<number>(915);
   const [bwKhz, setBwKhz] = useState<number>(200);
-  const [noiseFigureDb, setNoiseFigureDb] = useState<number>(4.5);
+  const [manualNfDb, setManualNfDb] = useState<number>(4.5);
   const [miscLossDb, setMiscLossDb] = useState<number>(2.0);
+  const [requiredSnrDb, setRequiredSnrDb] = useState<number>(15.0);
+
+  // Friis Cascade Noise Figure state
+  const [useCascadeNf, setUseCascadeNf] = useState<boolean>(true);
+  const [numStages, setNumStages] = useState<number>(3);
+  const [stages, setStages] = useState<RfStage[]>(DEFAULT_STAGES);
 
   useEffect(() => {
     setTxPowerDbm(30);
@@ -25,9 +44,53 @@ export const LinkBudgetTab: React.FC = () => {
     setDistanceKm(25);
     setFreqMhz(915);
     setBwKhz(200);
-    setNoiseFigureDb(4.5);
+    setManualNfDb(4.5);
     setMiscLossDb(2.0);
+    setRequiredSnrDb(15.0);
+    setUseCascadeNf(true);
+    setNumStages(3);
+    setStages(DEFAULT_STAGES);
   }, [resetCounter]);
+
+  const updateStage = (idx: number, patch: Partial<RfStage>) => {
+    setStages((prev) => prev.map((s, i) => (i === idx ? { ...s, ...patch } : s)));
+  };
+
+  // Friis cascaded noise figure & equivalent noise temperature
+  const cascade = useMemo(() => {
+    const activeStages = stages.slice(0, numStages);
+    let fTotal = 1;
+    let cumGainLin = 1;
+
+    const stageContributionsDb: number[] = [];
+    for (let i = 0; i < activeStages.length; i++) {
+      const fLin = Math.pow(10, activeStages[i].nfDb / 10);
+      const gLin = Math.pow(10, activeStages[i].gainDb / 10);
+      if (i === 0) {
+        fTotal = fLin;
+        stageContributionsDb.push(10 * Math.log10(fLin));
+      } else {
+        const contrib = (fLin - 1) / Math.max(cumGainLin, 1e-9);
+        fTotal += contrib;
+        stageContributionsDb.push(contrib);
+      }
+      cumGainLin *= gLin;
+    }
+
+    const totalNfDb = 10 * Math.log10(Math.max(fTotal, 1));
+    const equivTempK = T0_KELVIN * (fTotal - 1);
+    const totalGainDb = activeStages.reduce((acc, s) => acc + s.gainDb, 0);
+
+    return {
+      fTotal,
+      totalNfDb,
+      equivTempK,
+      totalGainDb,
+      stageContributionsDb,
+    };
+  }, [stages, numStages]);
+
+  const activeNfDb = useCascadeNf ? cascade.totalNfDb : manualNfDb;
 
   const calc = useMemo(() => {
     const fHz = freqMhz * 1e6;
@@ -41,15 +104,17 @@ export const LinkBudgetTab: React.FC = () => {
 
     const thermalNoiseW = BOLTZMANN_K * T0_KELVIN * bHz;
     const thermalNoiseDbm = 10 * Math.log10(thermalNoiseW * 1000);
-    const totalNoiseDbm = thermalNoiseDbm + noiseFigureDb;
+    const totalNoiseDbm = thermalNoiseDbm + activeNfDb;
     const snrDb = rxPowerDbm - totalNoiseDbm;
-    const cn0DbHz = rxPowerDbm - (10 * Math.log10(BOLTZMANN_K * T0_KELVIN * 1000) + noiseFigureDb);
+    const linkMarginDb = snrDb - requiredSnrDb;
+    const cn0DbHz = rxPowerDbm - (10 * Math.log10(BOLTZMANN_K * T0_KELVIN * 1000) + activeNfDb);
 
     const maxDist = Math.max(50, distanceKm * 2.5);
     const pts = 160;
     const distArr = new Float64Array(pts);
     const rxCurve = new Float64Array(pts);
     const snrCurve = new Float64Array(pts);
+    const reqCurve = new Float64Array(pts);
 
     for (let i = 0; i < pts; i++) {
       const dk = 0.5 + (i / (pts - 1)) * (maxDist - 0.5);
@@ -58,6 +123,7 @@ export const LinkBudgetTab: React.FC = () => {
       const pr = eirpDbm + rxGainDbi - loss - miscLossDb;
       rxCurve[i] = pr;
       snrCurve[i] = pr - totalNoiseDbm;
+      reqCurve[i] = requiredSnrDb;
     }
 
     return {
@@ -68,32 +134,52 @@ export const LinkBudgetTab: React.FC = () => {
       thermalNoiseDbm,
       totalNoiseDbm,
       snrDb,
+      linkMarginDb,
       cn0DbHz,
       distArr,
       rxCurve,
       snrCurve,
+      reqCurve,
       maxDist,
     };
-  }, [txPowerDbm, txGainDbi, rxGainDbi, distanceKm, freqMhz, bwKhz, noiseFigureDb, miscLossDb]);
+  }, [
+    txPowerDbm,
+    txGainDbi,
+    rxGainDbi,
+    distanceKm,
+    freqMhz,
+    bwKhz,
+    activeNfDb,
+    miscLossDb,
+    requiredSnrDb,
+  ]);
 
   return (
     <div className="flex flex-col gap-5">
       {/* 1. HERO SCOPE */}
       <Plot
         hero
-        title="Primary Scope: Link SNR vs. Propagation Distance"
-        subtitle={`Operating point d = ${distanceKm} km · fc = ${freqMhz} MHz · NF = ${noiseFigureDb} dB`}
+        title="Primary Scope: Link SNR vs. Propagation Distance & Required SNR Threshold"
+        subtitle={`d = ${distanceKm} km · fc = ${freqMhz} MHz · Active NF = ${activeNfDb.toFixed(2)} dB (${useCascadeNf ? 'Friis Cascade' : 'Manual'})`}
         xLabel="Distance (km)"
         yLabel="SNR (dB)"
         xRange={[0, calc.maxDist]}
         markers={[{ x: distanceKm, label: `d=${distanceKm}km`, color: '#D97706' }]}
         series={[
           { label: 'Link SNR (dB)', x: calc.distArr, y: calc.snrCurve, color: '#0284C7', lineWidth: 1.9 },
+          {
+            label: `Required SNR (${requiredSnrDb.toFixed(1)} dB)`,
+            x: calc.distArr,
+            y: calc.reqCurve,
+            color: '#D97706',
+            dashed: true,
+            lineWidth: 1.6,
+          },
         ]}
       />
 
       {/* 2. DIGITAL READOUT STRIP */}
-      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
+      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
         <ReadoutCard
           label="Free-Space Path Loss"
           measured={calc.fsplDb.toFixed(2)}
@@ -101,22 +187,23 @@ export const LinkBudgetTab: React.FC = () => {
           note={`λ = ${(calc.lambdaM * 100).toFixed(2)} cm`}
         />
         <ReadoutCard
-          label="EIRP (Pt + Gt)"
-          measured={calc.eirpDbm.toFixed(2)}
-          unit="dBm"
-          note={`${Math.pow(10, (calc.eirpDbm - 30) / 10).toFixed(2)} W`}
-        />
-        <ReadoutCard
           label="Received Power (Pr)"
           measured={calc.rxPowerDbm.toFixed(2)}
           unit="dBm"
-          note="Friis equation"
+          note={`EIRP = ${calc.eirpDbm.toFixed(1)} dBm`}
         />
         <ReadoutCard
-          label="Rx Noise Floor (N)"
-          measured={calc.totalNoiseDbm.toFixed(2)}
-          unit="dBm"
-          theory={`${calc.thermalNoiseDbm.toFixed(1)} + NF`}
+          label="Total Cascade NF"
+          measured={cascade.totalNfDb.toFixed(2)}
+          unit="dB"
+          bandwidth={`${numStages} stages`}
+          note={`T_e = ${cascade.equivTempK.toFixed(1)} K`}
+        />
+        <ReadoutCard
+          label="Equiv. Noise Temp (Te)"
+          measured={cascade.equivTempK.toFixed(1)}
+          unit="K"
+          theory={`${(T0_KELVIN * (Math.pow(10, cascade.totalNfDb / 10) - 1)).toFixed(1)} K`}
         />
         <ReadoutCard
           label="Link Output SNR"
@@ -124,10 +211,87 @@ export const LinkBudgetTab: React.FC = () => {
           unit="dB"
           note={`C/N₀ = ${calc.cn0DbHz.toFixed(1)} dB·Hz`}
         />
+        <ReadoutCard
+          label="Link Margin (vs Req)"
+          measured={`${calc.linkMarginDb >= 0 ? '+' : ''}${calc.linkMarginDb.toFixed(2)}`}
+          unit="dB"
+          note={calc.linkMarginDb >= 0 ? '● LINK CLOSES' : '▲ INSUFFICIENT MARGIN'}
+        />
       </section>
 
-      {/* 3. SLIM HORIZONTAL CONTROL DECK */}
-      <section className="grid grid-cols-2 md:grid-cols-4 gap-5 border-b border-slate-200 pb-4">
+      {/* 3. FRIIS CASCADE NOISE FIGURE CALCULATOR */}
+      <section className="border border-slate-200 rounded-md bg-white p-4 flex flex-col gap-4 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+          <div>
+            <h3 className="text-xs font-mono font-bold tracking-wider text-sky-700 uppercase">
+              Friis Cascaded Noise Figure Calculator (F = F₁ + (F₂−1)/G₁ + …)
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              Configure up to 4 RF stages · Net Rx Chain Gain = {cascade.totalGainDb.toFixed(1)} dB ·
+              Total NF = {cascade.totalNfDb.toFixed(2)} dB · T_e = {cascade.equivTempK.toFixed(1)} K
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4">
+            <div className="w-48">
+              <SegmentedControl<string>
+                label="Number of Stages"
+                value={String(numStages)}
+                options={[
+                  { value: '1', label: '1' },
+                  { value: '2', label: '2' },
+                  { value: '3', label: '3' },
+                  { value: '4', label: '4' },
+                ]}
+                onChange={(v) => setNumStages(Number(v))}
+              />
+            </div>
+
+            <div className="w-52">
+              <ToggleSwitch
+                label="Use Cascade NF in Link"
+                checked={useCascadeNf}
+                onChange={setUseCascadeNf}
+                description={useCascadeNf ? 'Using Friis NF' : 'Using manual NF slider'}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          {stages.slice(0, numStages).map((st, idx) => (
+            <div
+              key={st.name}
+              className="border border-slate-200 rounded-md p-3 bg-[#F8FAFC] flex flex-col gap-2.5"
+            >
+              <div className="text-xs font-semibold text-slate-800 border-b border-slate-200 pb-1">
+                {st.name}
+              </div>
+              <ParameterSlider
+                label="Gain (G)"
+                value={st.gainDb}
+                min={-12}
+                max={35}
+                step={0.5}
+                unit="dB"
+                onChange={(v) => updateStage(idx, { gainDb: v })}
+              />
+              <ParameterSlider
+                label="Noise Figure (NF)"
+                value={st.nfDb}
+                min={0.5}
+                max={15}
+                step={0.1}
+                unit="dB"
+                onChange={(v) => updateStage(idx, { nfDb: v })}
+              />
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* 4. SLIM HORIZONTAL LINK PARAMETERS DECK */}
+      <section className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-5 border-b border-slate-200 pb-4">
         <ParameterSlider
           label="Transmit Power (Pt)"
           value={txPowerDbm}
@@ -165,6 +329,15 @@ export const LinkBudgetTab: React.FC = () => {
           onChange={setDistanceKm}
         />
         <ParameterSlider
+          label="Required SNR (Threshold)"
+          value={requiredSnrDb}
+          min={0}
+          max={40}
+          step={0.5}
+          unit="dB"
+          onChange={setRequiredSnrDb}
+        />
+        <ParameterSlider
           label="Frequency (fc)"
           value={freqMhz}
           min={50}
@@ -183,13 +356,14 @@ export const LinkBudgetTab: React.FC = () => {
           onChange={setBwKhz}
         />
         <ParameterSlider
-          label="Noise Figure (NF)"
-          value={noiseFigureDb}
+          label="Manual NF Override"
+          value={manualNfDb}
           min={0.5}
           max={15}
           step={0.5}
           unit="dB"
-          onChange={setNoiseFigureDb}
+          disabled={useCascadeNf}
+          onChange={setManualNfDb}
         />
         <ParameterSlider
           label="Misc Losses (L)"
@@ -202,7 +376,7 @@ export const LinkBudgetTab: React.FC = () => {
         />
       </section>
 
-      {/* 4. SECONDARY SCOPE */}
+      {/* 5. SECONDARY SCOPE */}
       <Plot
         title="Link Power Level Breakdown (dBm)"
         subtitle="Tx Power → EIRP → Received Power → Thermal & Receiver Noise Floor"

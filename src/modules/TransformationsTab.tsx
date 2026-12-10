@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { FS, InputSignalType } from '../dsp';
 import { useSimulation } from '../state/SimulationContext';
-import { Plot } from '../components/Plot';
+import { Plot, PlotMarker } from '../components/Plot';
 import { ParameterSlider, ReadoutCard, SegmentedControl } from '../components/Controls';
 
 export const TransformationsTab: React.FC = () => {
@@ -35,6 +35,53 @@ export const TransformationsTab: React.FC = () => {
     }
     return out;
   }, [activeHilbert.instFreqHz]);
+
+  // Theoretical instantaneous frequency curve (kHz)
+  const theoryInstFreqKhz = useMemo(() => {
+    const n = simResult.message.length;
+    const out = new Float64Array(n);
+    if (stage === 'before') {
+      out.fill(params.messageFreqHz / 1000);
+    } else if (params.modulation === 'fm') {
+      const fcKhz = params.carrierFreqHz / 1000;
+      const kfKhz = params.freqDeviationHz / 1000;
+      for (let i = 0; i < n; i++) {
+        out[i] = fcKhz + kfKhz * simResult.message[i];
+      }
+    } else if (params.modulation === 'ssb_usb') {
+      out.fill((params.carrierFreqHz + params.messageFreqHz) / 1000);
+    } else if (params.modulation === 'ssb_lsb') {
+      out.fill((params.carrierFreqHz - params.messageFreqHz) / 1000);
+    } else {
+      out.fill(params.carrierFreqHz / 1000);
+    }
+    return out;
+  }, [
+    stage,
+    params.modulation,
+    params.carrierFreqHz,
+    params.freqDeviationHz,
+    params.messageFreqHz,
+    simResult.message,
+  ]);
+
+  const specMarkers: PlotMarker[] = useMemo(() => {
+    if (params.inputType === 'audio') return [];
+    const fmKhz = params.messageFreqHz / 1000;
+    if (stage === 'before') {
+      const list: PlotMarker[] = [{ x: fmKhz, label: `fm=${fmKhz.toFixed(1)}k`, color: '#D97706' }];
+      if ((params.inputType === 'triangle' || params.inputType === 'pulse') && fmKhz * 3 <= 20) {
+        list.push({ x: fmKhz * 3, label: '3·fm', color: '#64748B' });
+      }
+      return list;
+    }
+    const fcKhz = params.carrierFreqHz / 1000;
+    return [
+      { x: fcKhz - fmKhz, label: 'fc−fm', color: '#64748B' },
+      { x: fcKhz, label: `fc=${fcKhz}k`, color: '#D97706' },
+      { x: fcKhz + fmKhz, label: 'fc+fm', color: '#64748B' },
+    ];
+  }, [stage, params.inputType, params.messageFreqHz, params.carrierFreqHz]);
 
   const stats = useMemo(() => {
     const sig = activeHilbert.real;
@@ -104,25 +151,38 @@ export const TransformationsTab: React.FC = () => {
           theory="0.0000"
         />
         <ReadoutCard
-          label="RMS: x(t) vs. H{x(t)}"
-          measured={`${stats.rmsReal.toFixed(3)} / ${stats.rmsImag.toFixed(3)}`}
+          label="Hilbert RMS ||x̂(t)||"
+          measured={stats.rmsImag.toFixed(3)}
           unit="V"
-          note="Equal RMS (all-pass)"
+          theory={`${stats.rmsReal.toFixed(3)} V (RMS x)`}
         />
         <ReadoutCard
-          label="Envelope Range |z(t)|"
-          measured={`${stats.minEnv.toFixed(3)} – ${stats.maxEnv.toFixed(3)}`}
+          label="Analytic Peak |z(t)|_max"
+          measured={stats.maxEnv.toFixed(3)}
           unit="V"
-          note={stage === 'after' && params.modulation === 'fm' ? 'FM constant env.' : 'Analytic peak'}
+          theory={
+            stage === 'after' && params.modulation === 'fm'
+              ? '1.000 V (FM const.)'
+              : stage === 'after' && params.modulation === 'am'
+                ? `${(1 + params.modIndex * params.messageAmpV).toFixed(3)} V`
+                : `${params.messageAmpV.toFixed(3)} V`
+          }
+          bandwidth={`min=${stats.minEnv.toFixed(2)}V`}
         />
         <ReadoutCard
           label="Dominant Spectral Peak"
           measured={(stats.peakFreqHz / 1000).toFixed(2)}
           unit={`kHz (${stats.peakDb.toFixed(1)} dBV)`}
           theory={
-            stage === 'before'
-              ? `${(params.messageFreqHz / 1000).toFixed(2)} kHz`
-              : `${(params.carrierFreqHz / 1000).toFixed(2)} kHz`
+            params.inputType === 'audio'
+              ? undefined
+              : stage === 'before'
+                ? `${(params.messageFreqHz / 1000).toFixed(2)} kHz`
+                : params.modulation === 'ssb_usb'
+                  ? `${((params.carrierFreqHz + params.messageFreqHz) / 1000).toFixed(2)} kHz`
+                  : params.modulation === 'ssb_lsb'
+                    ? `${((params.carrierFreqHz - params.messageFreqHz) / 1000).toFixed(2)} kHz`
+                    : `${(params.carrierFreqHz / 1000).toFixed(2)} kHz`
           }
         />
       </section>
@@ -177,11 +237,12 @@ export const TransformationsTab: React.FC = () => {
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <Plot
           title={`Fourier Magnitude Spectrum (${stage === 'before' ? 'Baseband' : 'RF'})`}
-          subtitle="8192-point Hann FFT"
+          subtitle="8192-point Hann FFT with theoretical frequency markers"
           xLabel="Frequency (kHz)"
           yLabel="Magnitude (dBV)"
           xRange={stage === 'before' ? [0, 20] : [0, 100]}
           yRange={[-90, 10]}
+          markers={specMarkers}
           series={
             stage === 'before'
               ? [
@@ -215,13 +276,24 @@ export const TransformationsTab: React.FC = () => {
 
         <Plot
           title="Instantaneous Frequency f_inst(t)"
-          subtitle="(1/2π) · dφ/dt"
+          subtitle="Measured (1/2π) dφ/dt vs. theoretical instantaneous frequency"
           xLabel="Time (ms)"
           yLabel="Frequency (kHz)"
           xRange={[0, timeSpanMs]}
           yRange={stage === 'after' ? [0, 100] : [-10, 15]}
           series={[
-            { label: 'f_inst(t)', x: timeMs, y: instFreqKhz, color: '#D97706', lineWidth: 1.5 },
+            { label: 'Measured f_inst(t)', x: timeMs, y: instFreqKhz, color: '#0284C7', lineWidth: 1.5 },
+            {
+              label:
+                stage === 'after' && params.modulation === 'fm'
+                  ? 'Theory fc + kf·m(t)'
+                  : 'Theory Freq',
+              x: timeMs,
+              y: theoryInstFreqKhz,
+              color: '#D97706',
+              dashed: true,
+              lineWidth: 1.4,
+            },
           ]}
         />
       </section>

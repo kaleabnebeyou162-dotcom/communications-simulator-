@@ -130,8 +130,10 @@ function evaluateTheoryMatch(
   if (isLogUnit) {
     return Math.abs(measNum - theoNum) <= 0.5 ? 'match' : 'drift';
   }
-  const denom = Math.max(Math.abs(theoNum), 1e-6);
-  return Math.abs(measNum - theoNum) / denom <= 0.05 ? 'match' : 'drift';
+  if (Math.abs(theoNum) < 0.02) {
+    return Math.abs(measNum - theoNum) <= 0.05 ? 'match' : 'drift';
+  }
+  return Math.abs(measNum - theoNum) / Math.abs(theoNum) <= 0.05 ? 'match' : 'drift';
 }
 
 function useAnimatedDisplay(raw: string): string {
@@ -183,7 +185,8 @@ export const ReadoutCard: React.FC<{
   unit?: string;
   theory?: string;
   note?: string;
-}> = ({ label, measured, unit, theory, note }) => {
+  bandwidth?: string;
+}> = ({ label, measured, unit, theory, note, bandwidth }) => {
   const animatedVal = useAnimatedDisplay(measured);
   const matchStatus = evaluateTheoryMatch(measured, theory, unit);
 
@@ -191,18 +194,25 @@ export const ReadoutCard: React.FC<{
     <div className="bg-white px-3.5 py-2.5 flex flex-col justify-between gap-0.5 min-w-0">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] font-medium text-slate-500 truncate">{label}</span>
-        {matchStatus && (
-          <span
-            title={
-              matchStatus === 'match'
-                ? 'Measured matches theory within tolerance (±5% / ±0.5 dB)'
-                : 'Measured deviates from theory (>5% / >0.5 dB)'
-            }
-            className={`w-2 h-2 rounded-full shrink-0 ${
-              matchStatus === 'match' ? 'bg-emerald-500' : 'bg-amber-500'
-            }`}
-          />
-        )}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {bandwidth && (
+            <span className="text-[10px] font-mono text-slate-400 whitespace-nowrap">
+              {bandwidth}
+            </span>
+          )}
+          {matchStatus && (
+            <span
+              title={
+                matchStatus === 'match'
+                  ? 'Measured matches theory within tolerance (±5% linear / ±0.5 dB)'
+                  : 'Measured deviates from theory (>5% linear / >0.5 dB)'
+              }
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                matchStatus === 'match' ? 'bg-emerald-500' : 'bg-amber-500'
+              }`}
+            />
+          )}
+        </div>
       </div>
 
       <div className="flex items-baseline gap-1 min-w-0">
@@ -213,11 +223,13 @@ export const ReadoutCard: React.FC<{
       </div>
 
       {theory !== undefined ? (
-        <div className="text-[11px] font-mono text-amber-600 truncate">
+        <div className="text-[11px] font-mono text-amber-600 truncate" title={`Theory: ${theory}`}>
           Theory: {theory}
         </div>
       ) : note ? (
-        <div className="text-[11px] text-slate-500 truncate">{note}</div>
+        <div className="text-[11px] text-slate-500 truncate" title={note}>
+          {note}
+        </div>
       ) : null}
     </div>
   );

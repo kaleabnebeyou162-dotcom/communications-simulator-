@@ -1,37 +1,107 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Play } from 'lucide-react';
 import {
+  AUDIO_BW,
   FS,
   N_SAMPLES,
   applyChannel,
   computeEmphasisResponseDb,
+  computeEmphasisTheoreticalImprovementDb,
   computeSpectrum,
   demodulateSignal,
   generateMessageSignal,
-  getTransmissionBandwidthHz,
+  getIfNoiseBandwidthHz,
   modulateSignal,
   signalPower,
 } from '../dsp';
 import { useSimulation } from '../state/SimulationContext';
 import { Plot } from '../components/Plot';
-import { ParameterSlider, ReadoutCard, ToggleSwitch } from '../components/Controls';
+import {
+  ParameterSlider,
+  ReadoutCard,
+  SegmentedControl,
+  ToggleSwitch,
+} from '../components/Controls';
+import type {
+  FmThresholdSweepResult,
+  WorkerRequest,
+  WorkerResponse,
+} from '../workers/dspWorker';
 
 export const FmThresholdTab: React.FC = () => {
   const { resetCounter } = useSimulation();
-  const [snrDb, setSnrDb] = useState<number>(4);
-  const [kfKhzPerV, setKfKhzPerV] = useState<number>(8);
+  const [snrCDb, setSnrCDb] = useState<number>(14);
+  const [betaW, setBetaW] = useState<number>(2.0);
   const [fmHz, setFmHz] = useState<number>(2500);
   const [emphasisOn, setEmphasisOn] = useState<boolean>(true);
+  const [tauUs, setTauUs] = useState<number>(75);
+
+  const [sweepResult, setSweepResult] = useState<FmThresholdSweepResult | null>(null);
+  const [isSweeping, setIsSweeping] = useState<boolean>(false);
+  const [sweepProgress, setSweepProgress] = useState<number>(0);
+
+  const workerRef = useRef<Worker | null>(null);
+  const reqIdRef = useRef<number>(0);
 
   useEffect(() => {
-    setSnrDb(4);
-    setKfKhzPerV(8);
+    const worker = new Worker(new URL('../workers/dspWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+    workerRef.current = worker;
+
+    worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
+      const msg = e.data;
+      if (msg.id !== reqIdRef.current) return;
+      if (msg.type === 'progress') {
+        setSweepProgress(msg.pct);
+      } else if (msg.type === 'result' && msg.task === 'fm_threshold_sweep') {
+        setSweepResult(msg.data);
+        setIsSweeping(false);
+        setSweepProgress(100);
+      }
+    };
+
+    return () => {
+      worker.terminate();
+      workerRef.current = null;
+    };
+  }, []);
+
+  const triggerSweep = (
+    bW = betaW,
+    fM = fmHz,
+    empOn = emphasisOn,
+    tUs = tauUs
+  ) => {
+    if (!workerRef.current) return;
+    const id = ++reqIdRef.current;
+    setIsSweeping(true);
+    setSweepProgress(0);
+    const req: WorkerRequest = {
+      id,
+      task: 'fm_threshold_sweep',
+      betaW: bW,
+      fmHz: fM,
+      emphasisOn: empOn,
+      emphasisTauUs: tUs,
+      amModIndex: 0.8,
+    };
+    workerRef.current.postMessage(req);
+  };
+
+  useEffect(() => {
+    setSnrCDb(14);
+    setBetaW(2.0);
     setFmHz(2500);
     setEmphasisOn(true);
+    setTauUs(75);
+    triggerSweep(2.0, 2500, true, 75);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetCounter]);
 
   const sim = useMemo(() => {
     const fc = 50_000;
-    const kf = kfKhzPerV * 1000;
+    const kf = betaW * AUDIO_BW;
     const { timeSec, message } = generateMessageSignal(
       {
         inputType: 'sine',
@@ -43,7 +113,7 @@ export const FmThresholdTab: React.FC = () => {
       N_SAMPLES
     );
 
-    const ifBw = getTransmissionBandwidthHz('fm', Math.max(fmHz, 5000), kf);
+    const ifBw = getIfNoiseBandwidthHz('fm', kf, AUDIO_BW);
 
     const runCase = (useEmphasis: boolean) => {
       const modOut = modulateSignal(
@@ -55,11 +125,12 @@ export const FmThresholdTab: React.FC = () => {
           modIndex: 0.8,
           freqDeviationHz: kf,
           preEmphasisEnabled: useEmphasis,
+          emphasisTauUs: tauUs,
         },
-        fmHz
+        AUDIO_BW
       );
 
-      const chanOut = applyChannel(modOut.modulated, 0, true, snrDb, 4049);
+      const chanOut = applyChannel(modOut.modulated, 0, true, snrCDb, 4049, AUDIO_BW, FS);
 
       const cleanOut = demodulateSignal(chanOut.cleanReceived, FS, {
         modulation: 'fm',
@@ -71,6 +142,7 @@ export const FmThresholdTab: React.FC = () => {
         freqErrorHz: 0,
         ifBandwidthHz: ifBw,
         preEmphasisEnabled: useEmphasis,
+        emphasisTauUs: tauUs,
         attenuationGain: chanOut.attenuationGain,
       });
 
@@ -84,6 +156,7 @@ export const FmThresholdTab: React.FC = () => {
         freqErrorHz: 0,
         ifBandwidthHz: ifBw,
         preEmphasisEnabled: useEmphasis,
+        emphasisTauUs: tauUs,
         attenuationGain: chanOut.attenuationGain,
       });
 
@@ -107,7 +180,13 @@ export const FmThresholdTab: React.FC = () => {
     const noEmphRun = emphasisOn ? runCase(false) : activeRun;
     const withEmphRun = emphasisOn ? activeRun : runCase(true);
 
-    const preDetectionCnrDb = snrDb + 10 * Math.log10((FS * 0.5) / ifBw);
+    // Pre-detection IF CNR = SNR_C * (W / B_T)
+    const preDetectionCnrDb = snrCDb + 10 * Math.log10(AUDIO_BW / ifBw);
+
+    // Theoretical above-threshold Flat FM SNR_o = 3 * betaW^2 * Pm_norm * SNR_C (Pm_norm = 0.5)
+    const flatTheoryDb = 10 * Math.log10(3 * betaW * betaW * 0.5 * Math.pow(10, snrCDb / 10));
+    const emphTheoryGainDb = computeEmphasisTheoreticalImprovementDb(AUDIO_BW, tauUs * 1e-6);
+    const emphTheoryDb = flatTheoryDb + emphTheoryGainDb;
 
     const numF = 240;
     const respFreqsHz = new Float64Array(numF);
@@ -117,7 +196,7 @@ export const FmThresholdTab: React.FC = () => {
       respFreqsHz[i] = f;
       respFreqsKhz[i] = f / 1000;
     }
-    const emphResp = computeEmphasisResponseDb(respFreqsHz);
+    const emphResp = computeEmphasisResponseDb(respFreqsHz, tauUs * 1e-6);
 
     const activeNoiseSpec = computeSpectrum(activeRun.residual, FS, 'hann');
     const noEmphNoiseSpec = computeSpectrum(noEmphRun.residual, FS, 'hann');
@@ -131,91 +210,184 @@ export const FmThresholdTab: React.FC = () => {
       withEmphRun,
       preDetectionCnrDb,
       ifBw,
+      flatTheoryDb,
+      emphTheoryGainDb,
+      emphTheoryDb,
       respFreqsKhz,
       emphResp,
       specFreqsKhz,
       activeNoiseDb: activeNoiseSpec.magDb,
       noEmphNoiseDb: noEmphNoiseSpec.magDb,
     };
-  }, [snrDb, kfKhzPerV, fmHz, emphasisOn]);
+  }, [snrCDb, betaW, fmHz, emphasisOn, tauUs]);
 
   const belowThreshold = sim.preDetectionCnrDb < 10;
   const emphGainDb = sim.withEmphRun.outSnr - sim.noEmphRun.outSnr;
+  const cornerFreqHz = 1 / (2 * Math.PI * tauUs * 1e-6);
 
   return (
     <div className="flex flex-col gap-5">
-      {/* 1. HERO SCOPE */}
-      <Plot
-        hero
-        title="Primary Scope: FM Discriminator Output (Threshold Clicks & De-Emphasis)"
-        subtitle={
-          belowThreshold
-            ? 'Sub-threshold CNR triggers 2π phase-slip impulses ("clicks")'
-            : 'Nominal linear FM operation above 10 dB IF threshold'
-        }
-        xLabel="Time (ms)"
-        yLabel="Amplitude (V)"
-        xRange={[0, 6]}
-        series={[
-          { label: 'Original m(t)', x: sim.timeMs, y: sim.message, color: '#0284C7', lineWidth: 1.7 },
-          {
-            label: emphasisOn ? 'Demod + De-Emphasis' : 'Demod (Flat)',
-            x: sim.timeMs,
-            y: sim.activeRun.demod,
-            color: '#D97706',
-            lineWidth: 1.5,
-          },
-        ]}
-      />
+      {/* 1. HERO SCOPE: FM THRESHOLD CURVE + AM COMPARISON */}
+      <section className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-slate-600 font-mono">
+            Deviation Ratio β_W = Δf / W = {betaW.toFixed(2)} (Δf = {(betaW * 5).toFixed(1)} kHz) ·
+            Threshold Knee ≈ {sweepResult ? `${sweepResult.thresholdBoundarySnrCDb.toFixed(1)} dB SNR_C` : '—'}
+          </div>
+          <button
+            type="button"
+            disabled={isSweeping}
+            onClick={() => triggerSweep()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded bg-[#0284C7] text-white text-xs font-semibold hover:bg-[#0369A1] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <Play className="w-3.5 h-3.5" />
+            <span>{isSweeping ? `Sweeping ${sweepProgress}%` : 'Run Threshold Sweep'}</span>
+          </button>
+        </div>
+
+        {isSweeping && (
+          <div className="w-full h-1.5 bg-slate-100 rounded-full overflow-hidden">
+            <div
+              className="h-full bg-[#0284C7] transition-all duration-150"
+              style={{ width: `${sweepProgress}%` }}
+            />
+          </div>
+        )}
+
+        {sweepResult ? (
+          <Plot
+            hero
+            title="Primary Scope: FM Threshold Effect vs. Above-Threshold Theory & AM Envelope"
+            subtitle={`Shaded region = sub-threshold IF CNR < 10 dB · Emphasis ${emphasisOn ? `ON (τ=${tauUs} µs)` : 'OFF'}`}
+            xLabel="Channel SNR_C (dB, W = 5 kHz)"
+            yLabel="Output SNR_o (dB)"
+            xRange={[-3, 39]}
+            regions={[
+              {
+                xStart: -3,
+                xEnd: sweepResult.thresholdBoundarySnrCDb,
+                label: 'Threshold Region (CNR_IF < 10 dB)',
+                color: 'rgba(217, 119, 6, 0.11)',
+              },
+            ]}
+            markers={[
+              ...(sweepResult.kneeSnrCDb !== null
+                ? [
+                    {
+                      x: sweepResult.kneeSnrCDb,
+                      label: `Knee=${sweepResult.kneeSnrCDb}dB`,
+                      color: '#DC2626',
+                    },
+                  ]
+                : []),
+              { x: snrCDb, label: `Op=${snrCDb}dB`, color: '#0284C7' },
+            ]}
+            series={[
+              {
+                label: 'FM Measured',
+                x: sweepResult.points.map((p) => p.snrCDb),
+                y: sweepResult.points.map((p) => p.fmMeasuredDb),
+                color: '#0284C7',
+                lineWidth: 2.1,
+              },
+              {
+                label: 'FM Theory (3·β_W²·Pm·SNR_C)',
+                x: sweepResult.points.map((p) => p.snrCDb),
+                y: sweepResult.points.map((p) => p.fmTheoryDb),
+                color: '#D97706',
+                dashed: true,
+                lineWidth: 1.7,
+              },
+              {
+                label: 'AM Envelope (μ=0.8)',
+                x: sweepResult.points.map((p) => p.snrCDb),
+                y: sweepResult.points.map((p) => p.amMeasuredDb),
+                color: '#059669',
+                lineWidth: 1.5,
+              },
+            ]}
+          />
+        ) : (
+          <Plot
+            hero
+            title="Primary Scope: FM Discriminator Time Waveform"
+            subtitle="Computing FM threshold sweep in worker..."
+            xLabel="Time (ms)"
+            yLabel="Amplitude (V)"
+            xRange={[0, 6]}
+            series={[
+              { label: 'Original m(t)', x: sim.timeMs, y: sim.message, color: '#0284C7', lineWidth: 1.7 },
+              { label: 'Demodulated', x: sim.timeMs, y: sim.activeRun.demod, color: '#D97706', lineWidth: 1.5 },
+            ]}
+          />
+        )}
+      </section>
 
       {/* 2. DIGITAL READOUT STRIP */}
-      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
+      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
         <ReadoutCard
           label="Pre-Detection IF CNR"
           measured={sim.preDetectionCnrDb.toFixed(2)}
           unit="dB"
-          note={belowThreshold ? '▲ BELOW 10 dB THRESHOLD' : '● ABOVE THRESHOLD'}
+          bandwidth={`B_T=${(sim.ifBw / 1000).toFixed(1)}k`}
+          theory={belowThreshold ? '< 10.0 dB (Click Regime)' : '≥ 10.0 dB (Linear)'}
         />
         <ReadoutCard
           label="Output SNR (Flat FM)"
           measured={sim.noEmphRun.outSnr.toFixed(2)}
           unit="dB"
-          note={`IF BW = ${(sim.ifBw / 1000).toFixed(1)} kHz`}
+          bandwidth="W=5.0k"
+          theory={`${sim.flatTheoryDb.toFixed(2)} dB`}
         />
         <ReadoutCard
-          label="Output SNR (75 µs Emphasis)"
+          label={`Output SNR (τ=${tauUs} µs)`}
           measured={sim.withEmphRun.outSnr.toFixed(2)}
           unit="dB"
-          note={emphasisOn ? 'Active' : 'Bypassed'}
+          bandwidth="W=5.0k"
+          theory={`${sim.emphTheoryDb.toFixed(2)} dB`}
         />
         <ReadoutCard
-          label="Emphasis Improvement"
+          label="Emphasis Gain (ΔSNR)"
           measured={`${emphGainDb >= 0 ? '+' : ''}${emphGainDb.toFixed(2)}`}
           unit="dB"
-          note="Measured on active signal"
+          bandwidth={`f₁=${(cornerFreqHz / 1000).toFixed(2)}k`}
+          theory={`+${sim.emphTheoryGainDb.toFixed(2)} dB`}
+        />
+        <ReadoutCard
+          label="Measured Threshold Knee"
+          measured={sweepResult?.kneeSnrCDb !== null && sweepResult ? `${sweepResult.kneeSnrCDb}` : 'None'}
+          unit={sweepResult?.kneeSnrCDb !== null ? 'dB' : ''}
+          theory={
+            sweepResult
+              ? `${sweepResult.thresholdBoundarySnrCDb.toFixed(1)} dB (10 dB CNR)`
+              : undefined
+          }
         />
       </section>
 
       {/* 3. SLIM HORIZONTAL CONTROL DECK */}
-      <section className="grid grid-cols-1 md:grid-cols-4 gap-5 border-b border-slate-200 pb-4 items-end">
+      <section className="grid grid-cols-1 md:grid-cols-5 gap-5 border-b border-slate-200 pb-4 items-end">
         <ParameterSlider
-          label="Channel SNR (0–100 kHz)"
-          value={snrDb}
-          min={-10}
+          label="Channel SNR_C (W = 5 kHz)"
+          value={snrCDb}
+          min={-3}
           max={40}
           step={0.5}
           unit="dB"
-          onChange={setSnrDb}
+          onChange={setSnrCDb}
         />
 
         <ParameterSlider
-          label="FM Deviation (kf)"
-          value={kfKhzPerV}
-          min={2}
-          max={15}
-          step={0.5}
-          unit="kHz/V"
-          onChange={setKfKhzPerV}
+          label="Deviation Ratio (β_W = Δf/W)"
+          value={betaW}
+          min={0.5}
+          max={4.5}
+          step={0.25}
+          unit={`Δf=${(betaW * 5).toFixed(1)}k`}
+          onChange={(v) => {
+            setBetaW(v);
+            triggerSweep(v, fmHz, emphasisOn, tauUs);
+          }}
         />
 
         <ParameterSlider
@@ -225,22 +397,62 @@ export const FmThresholdTab: React.FC = () => {
           max={4500}
           step={100}
           unit="Hz"
-          onChange={setFmHz}
+          onChange={(v) => {
+            setFmHz(v);
+            triggerSweep(betaW, v, emphasisOn, tauUs);
+          }}
+        />
+
+        <SegmentedControl<string>
+          label={`Time Constant τ (f₁=${(cornerFreqHz / 1000).toFixed(2)} kHz)`}
+          value={String(tauUs)}
+          options={[
+            { value: '25', label: '25 µs' },
+            { value: '50', label: '50 µs' },
+            { value: '75', label: '75 µs' },
+            { value: '100', label: '100 µs' },
+          ]}
+          onChange={(val) => {
+            const num = Number(val);
+            setTauUs(num);
+            triggerSweep(betaW, fmHz, emphasisOn, num);
+          }}
         />
 
         <ToggleSwitch
-          label="75 µs Pre-/De-Emphasis"
+          label="Pre-/De-Emphasis"
           checked={emphasisOn}
-          onChange={setEmphasisOn}
-          description="Corner f₁ = 2.12 kHz"
+          onChange={(c) => {
+            setEmphasisOn(c);
+            triggerSweep(betaW, fmHz, c, tauUs);
+          }}
+          description={`τ = ${tauUs} µs`}
         />
       </section>
 
       {/* 4. SECONDARY SCOPES */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <Plot
-          title="75 µs Pre-Emphasis & De-Emphasis Responses"
-          subtitle="Pre-boost vs. de-emphasis cut"
+          title="Discriminator Time Waveform (Clicks vs. Clean)"
+          subtitle={belowThreshold ? 'Sub-threshold 2π phase-slip clicks visible' : 'Linear above-threshold operation'}
+          xLabel="Time (ms)"
+          yLabel="Amplitude (V)"
+          xRange={[0, 6]}
+          series={[
+            { label: 'Original m(t)', x: sim.timeMs, y: sim.message, color: '#0284C7', lineWidth: 1.7 },
+            {
+              label: emphasisOn ? 'Demod + De-Emphasis' : 'Demod (Flat)',
+              x: sim.timeMs,
+              y: sim.activeRun.demod,
+              color: '#D97706',
+              lineWidth: 1.5,
+            },
+          ]}
+        />
+
+        <Plot
+          title={`${tauUs} µs Pre-Emphasis & De-Emphasis Responses`}
+          subtitle={`Corner frequency f₁ = ${(cornerFreqHz / 1000).toFixed(2)} kHz`}
           xLabel="Frequency (kHz)"
           yLabel="Gain (dB)"
           xRange={[0, 12]}
@@ -254,25 +466,15 @@ export const FmThresholdTab: React.FC = () => {
 
         <Plot
           title="Post-Detection Noise Spectrum (0–8 kHz)"
-          subtitle="f² discriminator noise vs. de-emphasis"
+          subtitle="f² discriminator noise vs. de-emphasis cut"
           xLabel="Frequency (kHz)"
           yLabel="Noise (dBV)"
           xRange={[0, 8]}
           yRange={[-90, 5]}
+          markers={[{ x: AUDIO_BW / 1000, label: 'W=5k', color: '#64748B' }]}
           series={[
             { label: 'Without Emphasis', x: sim.specFreqsKhz, y: sim.noEmphNoiseDb, color: '#D97706', lineWidth: 1.4 },
             { label: 'Active Output Noise', x: sim.specFreqsKhz, y: sim.activeNoiseDb, color: '#0284C7', lineWidth: 1.5 },
-          ]}
-        />
-
-        <Plot
-          title="Isolated Noise & Threshold Clicks"
-          subtitle="After 5 kHz audio LPF"
-          xLabel="Time (ms)"
-          yLabel="Noise (V)"
-          xRange={[0, 10]}
-          series={[
-            { label: 'Residual Noise', x: sim.timeMs, y: sim.activeRun.residual, color: '#D97706', lineWidth: 1.3 },
           ]}
         />
       </section>

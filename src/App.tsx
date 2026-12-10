@@ -4,11 +4,12 @@
  * ============================================================================
  */
 
-import React, { useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { BookOpen, RotateCcw } from 'lucide-react';
 import { TabId } from './dsp';
 import { SimulationProvider, useSimulation } from './state/SimulationContext';
-import { LandingPage } from './components/LandingPage';
+import { LandingPage, LANDING_CONTENT } from './components/LandingPage';
+import { AauLogo } from './components/AauLogo';
 import { BottomReferenceStrip, HelpDrawer } from './components/HelpPanel';
 import { SimulatorTab } from './modules/SimulatorTab';
 import { TransformationsTab } from './modules/TransformationsTab';
@@ -21,22 +22,20 @@ import { LinkBudgetTab } from './modules/LinkBudgetTab';
 import { ReceiverChainTab } from './modules/ReceiverChainTab';
 import { MediaTab } from './modules/MediaTab';
 
-const TABS: { id: TabId; label: string }[] = [
-  { id: 'simulator', label: '01. Simulator' },
-  { id: 'transforms', label: '02. Transforms' },
-  { id: 'coherent', label: '03. Coherent AM/SSB' },
-  { id: 'fm_bessel', label: '04. FM & Bessel' },
-  { id: 'superhet', label: '05. Superhet' },
-  { id: 'awgn_snr', label: '06. AWGN & SNR' },
-  { id: 'fm_threshold', label: '07. FM Threshold' },
-  { id: 'link_budget', label: '08. Link Budget' },
-  { id: 'receiver_chain', label: '09. Receiver Chain' },
-  { id: 'media', label: '10. Media' },
+const TABS: { id: TabId; num: string; label: string }[] = [
+  { id: 'simulator', num: '01', label: 'Simulator' },
+  { id: 'transforms', num: '02', label: 'Transforms' },
+  { id: 'coherent', num: '03', label: 'Coherent AM/SSB' },
+  { id: 'fm_bessel', num: '04', label: 'FM & Bessel' },
+  { id: 'superhet', num: '05', label: 'Superhet' },
+  { id: 'awgn_snr', num: '06', label: 'AWGN & SNR' },
+  { id: 'fm_threshold', num: '07', label: 'FM Threshold' },
+  { id: 'link_budget', num: '08', label: 'Link Budget' },
+  { id: 'receiver_chain', num: '09', label: 'Receiver Chain' },
+  { id: 'media', num: '10', label: 'Media' },
 ];
 
-const SimulatorWorkspace: React.FC<{ onScrollToHome: () => void }> = ({
-  onScrollToHome,
-}) => {
+const SimulatorWorkspace: React.FC<{ onReturnHome: () => void }> = ({ onReturnHome }) => {
   const { activeTab, setActiveTab, resetAll, params } = useSimulation();
   const [helpOpen, setHelpOpen] = useState(false);
 
@@ -66,39 +65,39 @@ const SimulatorWorkspace: React.FC<{ onScrollToHome: () => void }> = ({
   };
 
   return (
-    <section
-      id="simulator-section"
-      className="min-h-screen bg-[#F4F7FB] text-slate-900 flex flex-col overflow-x-hidden"
-    >
-      {/* Top Instrument Header */}
-      <header className="border-b border-slate-200 bg-white px-4 lg:px-6 py-2.5 flex items-center justify-between gap-4">
-        <div className="flex items-baseline gap-4 min-w-0">
+    <div className="min-h-screen bg-[#F4F7FB] text-slate-900 flex flex-col overflow-x-hidden">
+      {/* Top Instrument Header with Clickable Logo Button returning Home */}
+      <header className="border-b border-slate-200 bg-white px-4 lg:px-6 py-2.5 flex items-center justify-between gap-4 sticky top-0 z-30">
+        <div className="flex items-center gap-3.5 min-w-0">
           <button
             type="button"
-            onClick={onScrollToHome}
-            title="Scroll back to Home"
-            className="text-left min-w-0 cursor-pointer group"
+            onClick={onReturnHome}
+            title="Return to Home Page"
+            className="inline-flex items-center gap-2.5 px-2 py-1 -ml-2 rounded-lg border border-transparent hover:border-sky-600/30 hover:bg-sky-50/70 transition-all cursor-pointer group min-w-0"
           >
-            <h1 className="text-sm sm:text-base font-bold tracking-tight text-slate-950 group-hover:text-[#0284C7] transition-colors truncate">
-              Introduction to Communication Systems Simulator
-            </h1>
+            <AauLogo
+              size={36}
+              logoSrc={LANDING_CONTENT.logoSrc}
+              alt="Addis Ababa University Home"
+              className="group-hover:scale-105 transition-transform drop-shadow-2xs"
+            />
+            <div className="flex flex-col text-left min-w-0">
+              <span className="text-xs sm:text-sm font-bold tracking-tight text-slate-950 group-hover:text-[#0284C7] transition-colors truncate">
+                {LANDING_CONTENT.projectTitle}
+              </span>
+              <span className="text-[10px] font-mono text-slate-500 truncate hidden sm:block">
+                AAU · Click emblem to return Home
+              </span>
+            </div>
           </button>
 
-          <span className="hidden md:inline text-xs text-slate-500 truncate font-mono">
+          <span className="hidden xl:inline text-xs text-slate-500 truncate font-mono border-l border-slate-200 pl-3.5">
             fs = 200 kHz · fc = {(params.carrierFreqHz / 1000).toFixed(0)} kHz ·{' '}
             {params.modulation.toUpperCase()}
           </span>
         </div>
 
-        <div className="flex items-center gap-4 shrink-0">
-          <button
-            type="button"
-            onClick={onScrollToHome}
-            className="text-xs font-medium text-slate-600 hover:text-[#0284C7] transition-colors cursor-pointer whitespace-nowrap"
-          >
-            About
-          </button>
-
+        <div className="flex items-center gap-3.5 shrink-0">
           <button
             type="button"
             onClick={() => setHelpOpen((o) => !o)}
@@ -119,65 +118,79 @@ const SimulatorWorkspace: React.FC<{ onScrollToHome: () => void }> = ({
         </div>
       </header>
 
-      {/* Underline Tab Bar */}
-      <nav
-        aria-label="Simulator Modules"
-        className="border-b border-slate-200 bg-[#F8FAFC] px-4 lg:px-6"
-      >
-        <div className="max-w-[1440px] mx-auto flex flex-wrap items-center gap-x-5 gap-y-0.5">
-          {TABS.map((tab) => {
-            const active = tab.id === activeTab;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`py-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer border-b-2 -mb-px ${
-                  active
-                    ? 'border-[#0284C7] text-[#0284C7] font-semibold'
-                    : 'border-transparent text-slate-600 hover:text-slate-950'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      {/* Workspace Body: Vertical Left Tab Navigation + Main Scope Area */}
+      <div className="flex-1 w-full max-w-[1520px] mx-auto flex flex-col lg:flex-row min-w-0">
+        {/* Left Vertical Tab Sidebar (responsive 2-col/wrap rail on mobile, fixed vertical rail on lg+) */}
+        <aside
+          aria-label="Simulator Modules"
+          className="lg:w-52 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-[#F8FAFC] px-3 py-3 lg:py-4"
+        >
+          <div className="text-[10px] font-mono font-semibold uppercase tracking-wider text-slate-400 px-2.5 pb-2 hidden lg:block">
+            Modules (10)
+          </div>
+          <nav className="grid grid-cols-2 sm:grid-cols-5 lg:grid-cols-1 gap-1">
+            {TABS.map((tab) => {
+              const active = tab.id === activeTab;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`flex items-center gap-2 px-2.5 py-2 text-left text-xs rounded-r transition-colors cursor-pointer border-l-2 min-w-0 ${
+                    active
+                      ? 'border-[#0284C7] bg-white text-[#0284C7] font-semibold shadow-2xs'
+                      : 'border-transparent text-slate-600 hover:text-slate-950 hover:bg-white/60'
+                  }`}
+                >
+                  <span
+                    className={`font-mono text-[10px] shrink-0 ${
+                      active ? 'text-[#0284C7]' : 'text-slate-400'
+                    }`}
+                  >
+                    {tab.num}
+                  </span>
+                  <span className="truncate">{tab.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 lg:px-6 py-5 min-w-0">
-        {renderTab()}
-      </main>
+        {/* Main Content */}
+        <main className="flex-1 px-4 lg:px-6 py-5 min-w-0">
+          {renderTab()}
+        </main>
+      </div>
 
       {/* Slim Bottom Reference Strip */}
       <BottomReferenceStrip />
 
       {/* Collapsible Slide-Out Help Drawer */}
       <HelpDrawer open={helpOpen} onClose={() => setHelpOpen(false)} />
-    </section>
+    </div>
   );
 };
 
 export default function App() {
-  const simulatorRef = useRef<HTMLDivElement | null>(null);
+  const [showLanding, setShowLanding] = useState<boolean>(true);
 
-  const scrollToSimulator = () => {
-    simulatorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const openSimulator = () => {
+    setShowLanding(false);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
-  const scrollToHome = () => {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  const returnHome = () => {
+    setShowLanding(true);
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   return (
     <SimulationProvider>
-      <div className="flex flex-col">
-        <LandingPage onLaunch={scrollToSimulator} />
-        <div ref={simulatorRef}>
-          <SimulatorWorkspace onScrollToHome={scrollToHome} />
-        </div>
-      </div>
+      {showLanding ? (
+        <LandingPage onLaunch={openSimulator} />
+      ) : (
+        <SimulatorWorkspace onReturnHome={returnHome} />
+      )}
     </SimulationProvider>
   );
 }

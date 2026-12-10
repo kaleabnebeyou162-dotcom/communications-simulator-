@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Volume2, Square } from 'lucide-react';
+import { AlertTriangle, Volume2, Square } from 'lucide-react';
 import {
+  AUDIO_BW,
   FS,
   InputSignalType,
   ModulationScheme,
@@ -9,7 +10,7 @@ import {
   hilbertTransform,
 } from '../dsp';
 import { useSimulation } from '../state/SimulationContext';
-import { Plot, WaterfallData } from '../components/Plot';
+import { Plot, PlotMarker, WaterfallData } from '../components/Plot';
 import {
   ParameterSlider,
   ReadoutCard,
@@ -59,6 +60,53 @@ export const SimulatorTab: React.FC = () => {
     return out;
   }, [simResult.modulatedEnvelope]);
 
+  // Theoretical envelope for overlay verification
+  const theoryEnvelope = useMemo(() => {
+    const n = simResult.message.length;
+    const out = new Float64Array(n);
+    if (params.modulation === 'am') {
+      for (let i = 0; i < n; i++) {
+        out[i] = Math.abs(1 + params.modIndex * simResult.message[i]);
+      }
+    } else if (params.modulation === 'dsb_sc') {
+      for (let i = 0; i < n; i++) {
+        out[i] = Math.abs(simResult.message[i]);
+      }
+    } else if (params.modulation === 'fm') {
+      out.fill(1.0);
+    } else {
+      out.set(simResult.modulatedEnvelope);
+    }
+    return out;
+  }, [simResult.message, simResult.modulatedEnvelope, params.modulation, params.modIndex]);
+
+  const spectrumMarkers: PlotMarker[] = useMemo(() => {
+    const fcKhz = params.carrierFreqHz / 1000;
+    const fmKhz = params.messageFreqHz / 1000;
+    const list: PlotMarker[] = [{ x: fcKhz, label: `fc=${fcKhz}k`, color: '#D97706' }];
+    if (params.inputType === 'sine') {
+      if (params.modulation === 'am' || params.modulation === 'dsb_sc') {
+        list.push({ x: fcKhz - fmKhz, label: 'fc−fm', color: '#64748B' });
+        list.push({ x: fcKhz + fmKhz, label: 'fc+fm', color: '#64748B' });
+      } else if (params.modulation === 'ssb_usb') {
+        list.push({ x: fcKhz + fmKhz, label: 'fc+fm (USB)', color: '#059669' });
+      } else if (params.modulation === 'ssb_lsb') {
+        list.push({ x: fcKhz - fmKhz, label: 'fc−fm (LSB)', color: '#059669' });
+      } else if (params.modulation === 'fm') {
+        const halfCarson = simResult.metrics.theoreticalBwHz / 2000;
+        list.push({ x: Math.max(0, fcKhz - halfCarson), label: '−Bc/2', color: '#64748B' });
+        list.push({ x: Math.min(100, fcKhz + halfCarson), label: '+Bc/2', color: '#64748B' });
+      }
+    }
+    return list;
+  }, [
+    params.carrierFreqHz,
+    params.messageFreqHz,
+    params.inputType,
+    params.modulation,
+    simResult.metrics.theoreticalBwHz,
+  ]);
+
   const carrierBasebandPhasor = useMemo(() => {
     const n = Math.min(2048, simResult.modulated.length);
     const slice = simResult.modulated.subarray(0, n);
@@ -101,9 +149,27 @@ export const SimulatorTab: React.FC = () => {
   }, [simResult.received]);
 
   const m = simResult.metrics;
+  const isOvermodulatedEnvelope =
+    params.modulation === 'am' &&
+    params.receiverType === 'envelope' &&
+    m.effectiveModIndex > 1.0001;
 
   return (
     <div className="flex flex-col gap-5">
+      {isOvermodulatedEnvelope && (
+        <div
+          role="alert"
+          className="flex items-center gap-3 px-4 py-2.5 rounded-md border border-amber-400 bg-amber-50 text-amber-900 text-xs"
+        >
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <div>
+            <span className="font-semibold">AM Overmodulation Warning (μ = {m.effectiveModIndex.toFixed(2)} &gt; 1.0):</span>{' '}
+            The carrier phase reverses when 1 + ka·m(t) &lt; 0, causing envelope distortion. Linear
+            envelope SNR theory does not apply — switch to Coherent detection or reduce ka·Am ≤ 1.
+          </div>
+        </div>
+      )}
+
       {/* 1. HERO SCOPE PANEL */}
       <section className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -190,15 +256,22 @@ export const SimulatorTab: React.FC = () => {
         {heroView === 'modulated' && (
           <Plot
             hero
-            title="Primary Scope: Modulated Carrier s(t) & Analytic Envelope"
-            subtitle="RF carrier oscillation with ±|z(t)| envelope overlay"
+            title="Primary Scope: Modulated Carrier s(t) & Theoretical Envelope"
+            subtitle="RF carrier oscillation with measured |z(t)| and theoretical envelope overlay"
             xLabel="Time (ms)"
             yLabel="Voltage (V)"
             xRange={[0, rfZoomMs]}
             series={[
               { label: 'Modulated s(t)', x: timeMs, y: simResult.modulated, color: '#0284C7', lineWidth: 1.3 },
-              { label: '+Envelope |z(t)|', x: timeMs, y: simResult.modulatedEnvelope, color: '#D97706', lineWidth: 1.6 },
-              { label: '-Envelope -|z(t)|', x: timeMs, y: negEnvelope, color: '#D97706', dashed: true, lineWidth: 1.2 },
+              {
+                label: 'Theory Envelope',
+                x: timeMs,
+                y: theoryEnvelope,
+                color: '#D97706',
+                dashed: true,
+                lineWidth: 1.7,
+              },
+              { label: '-|z(t)|', x: timeMs, y: negEnvelope, color: '#64748B', dashed: true, lineWidth: 1.1 },
             ]}
           />
         )}
@@ -207,12 +280,12 @@ export const SimulatorTab: React.FC = () => {
           <Plot
             hero
             title="Primary Scope: Modulated vs. Received RF Spectrum"
-            subtitle="8192-point Hann-windowed FFT magnitude (dBV)"
+            subtitle="8192-point Hann-windowed FFT magnitude with theoretical spectral lines"
             xLabel="Frequency (kHz)"
             yLabel="Magnitude (dBV)"
             xRange={[0, 100]}
             yRange={[-90, 10]}
-            markers={[{ x: params.carrierFreqHz / 1000, label: `fc=${params.carrierFreqHz / 1000}k`, color: '#D97706' }]}
+            markers={spectrumMarkers}
             series={[
               { label: 'Modulated s(t)', x: freqsKhz, y: simResult.modulatedSpectrum.magDb, color: '#0284C7', lineWidth: 1.6 },
               { label: 'Received r(t)', x: freqsKhz, y: simResult.receivedSpectrum.magDb, color: '#D97706', lineWidth: 1.2 },
@@ -228,18 +301,20 @@ export const SimulatorTab: React.FC = () => {
           measured={(m.occupiedBwHz / 1000).toFixed(2)}
           unit="kHz"
           theory={`${(m.theoreticalBwHz / 1000).toFixed(2)} kHz`}
+          bandwidth={`B_T=${(m.ifNoiseBandwidthHz / 1000).toFixed(1)}k`}
         />
         <ReadoutCard
-          label="Total Power"
+          label="Total Power (1 Ω)"
           measured={m.totalPowerW.toFixed(3)}
           unit="W"
-          note="1 Ω ref load"
+          theory={`${m.theoreticalTotalPowerW.toFixed(3)} W`}
         />
         <ReadoutCard
-          label="Carrier / Sideband"
-          measured={`${m.carrierPowerW.toFixed(3)} / ${m.sidebandPowerW.toFixed(3)}`}
+          label="Carrier Power (Pc)"
+          measured={m.carrierPowerW.toFixed(3)}
           unit="W"
-          note="P_c / P_sb"
+          theory={`${m.theoreticalCarrierPowerW.toFixed(3)} W`}
+          bandwidth={`Psb=${m.sidebandPowerW.toFixed(3)}W`}
         />
         <ReadoutCard
           label="Efficiency (η)"
@@ -255,6 +330,7 @@ export const SimulatorTab: React.FC = () => {
           label="Pre-Det SNR (IF)"
           measured={fmtSnr(m.preDetectionSnrDb)}
           unit={Number.isFinite(m.preDetectionSnrDb) ? 'dB' : ''}
+          bandwidth={`B_T=${(m.ifNoiseBandwidthHz / 1000).toFixed(1)}k`}
           theory={
             Number.isFinite(m.theoreticalPreSnrDb)
               ? `${m.theoreticalPreSnrDb.toFixed(2)} dB`
@@ -265,10 +341,13 @@ export const SimulatorTab: React.FC = () => {
           label="Output SNR"
           measured={fmtSnr(m.outputSnrDb)}
           unit={Number.isFinite(m.outputSnrDb) ? 'dB' : ''}
+          bandwidth={`W=${(AUDIO_BW / 1000).toFixed(1)}k`}
           theory={
-            Number.isFinite(m.theoreticalOutputSnrDb)
-              ? `${m.theoreticalOutputSnrDb.toFixed(2)} dB`
-              : '∞'
+            !m.theoreticalOutputSnrApplicable
+              ? 'not applicable (overmodulated)'
+              : Number.isFinite(m.theoreticalOutputSnrDb)
+                ? `${m.theoreticalOutputSnrDb.toFixed(2)} dB`
+                : '∞'
           }
         />
       </section>
@@ -433,7 +512,7 @@ export const SimulatorTab: React.FC = () => {
               min={1}
               max={15}
               step={0.5}
-              unit={`kHz/V (β=${m.effectiveBeta.toFixed(2)})`}
+              unit={`kHz/V (βW=${m.effectiveBetaBw.toFixed(2)})`}
               onChange={(v) => updateParams({ freqDeviationHz: v * 1000 })}
             />
           )}
@@ -475,7 +554,7 @@ export const SimulatorTab: React.FC = () => {
           />
 
           <ParameterSlider
-            label="Channel SNR (100 kHz BW)"
+            label="Channel SNR_C (W = 5 kHz)"
             value={params.snrDb}
             min={-10}
             max={60}
@@ -490,15 +569,15 @@ export const SimulatorTab: React.FC = () => {
       {/* 4. SECONDARY DIAGNOSTIC SCOPES */}
       <section className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <Plot
-          title="Modulated Carrier & Envelope"
-          subtitle="RF waveform s(t) with ±|z(t)|"
+          title="Modulated Carrier & Theoretical Envelope"
+          subtitle="RF waveform s(t) with theoretical ±envelope overlay"
           xLabel="Time (ms)"
           yLabel="Voltage (V)"
           xRange={[0, rfZoomMs]}
           series={[
             { label: 'Modulated s(t)', x: timeMs, y: simResult.modulated, color: '#0284C7', lineWidth: 1.2 },
-            { label: '+Envelope', x: timeMs, y: simResult.modulatedEnvelope, color: '#D97706', lineWidth: 1.4 },
-            { label: '-Envelope', x: timeMs, y: negEnvelope, color: '#D97706', dashed: true, lineWidth: 1.1 },
+            { label: 'Theory Envelope', x: timeMs, y: theoryEnvelope, color: '#D97706', dashed: true, lineWidth: 1.5 },
+            { label: '-|z(t)|', x: timeMs, y: negEnvelope, color: '#64748B', dashed: true, lineWidth: 1.0 },
           ]}
         />
 
@@ -516,12 +595,12 @@ export const SimulatorTab: React.FC = () => {
 
         <Plot
           title="RF Frequency Spectrum"
-          subtitle="Modulated s(t) vs. Received r(t)"
+          subtitle="Modulated s(t) vs. Received r(t) with theoretical carrier/sideband markers"
           xLabel="Frequency (kHz)"
           yLabel="Magnitude (dBV)"
           xRange={[0, 100]}
           yRange={[-90, 10]}
-          markers={[{ x: params.carrierFreqHz / 1000, label: `fc=${params.carrierFreqHz / 1000}k`, color: '#D97706' }]}
+          markers={spectrumMarkers}
           series={[
             { label: 'Modulated s(t)', x: freqsKhz, y: simResult.modulatedSpectrum.magDb, color: '#0284C7', lineWidth: 1.5 },
             { label: 'Received r(t)', x: freqsKhz, y: simResult.receivedSpectrum.magDb, color: '#D97706', lineWidth: 1.2 },
@@ -530,11 +609,12 @@ export const SimulatorTab: React.FC = () => {
 
         <Plot
           title="Baseband Spectrum: Original vs. Demodulated"
-          subtitle="0–15 kHz audio band"
+          subtitle="0–15 kHz audio band (5 kHz LPF)"
           xLabel="Frequency (kHz)"
           yLabel="Magnitude (dBV)"
           xRange={[0, 15]}
           yRange={[-90, 10]}
+          markers={[{ x: AUDIO_BW / 1000, label: 'W=5k', color: '#D97706' }]}
           series={[
             { label: 'Message m(t)', x: freqsKhz, y: simResult.messageSpectrum.magDb, color: '#0284C7', lineWidth: 1.5 },
             { label: 'Demodulated m̂(t)', x: freqsKhz, y: simResult.demodSpectrum.magDb, color: '#D97706', dashed: true, lineWidth: 1.4 },

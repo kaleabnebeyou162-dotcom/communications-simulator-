@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import {
+  AUDIO_BW,
   FS,
   ModulationScheme,
   N_SAMPLES,
@@ -7,13 +8,12 @@ import {
   computeSpectrum,
   demodulateSignal,
   generateMessageSignal,
-  getMessageBandwidthHz,
-  getTransmissionBandwidthHz,
+  getIfNoiseBandwidthHz,
   modulateSignal,
   signalPower,
 } from '../dsp';
 import { useSimulation } from '../state/SimulationContext';
-import { Plot } from '../components/Plot';
+import { Plot, PlotMarker } from '../components/Plot';
 import { ParameterSlider, ReadoutCard, SegmentedControl } from '../components/Controls';
 
 type CoherentScheme = 'am' | 'dsb_sc' | 'ssb_usb' | 'ssb_lsb';
@@ -37,7 +37,6 @@ export const CoherentAmTab: React.FC = () => {
       N_SAMPLES
     );
 
-    const msgBw = getMessageBandwidthHz(params.inputType, params.messageFreqHz);
     const modOut = modulateSignal(
       message,
       FS,
@@ -47,7 +46,7 @@ export const CoherentAmTab: React.FC = () => {
         modIndex: params.modIndex,
         freqDeviationHz: params.freqDeviationHz,
       },
-      msgBw
+      AUDIO_BW
     );
 
     const chanOut = applyChannel(
@@ -55,11 +54,14 @@ export const CoherentAmTab: React.FC = () => {
       params.attenuationDb,
       params.awgnEnabled,
       params.snrDb,
-      2026
+      2026,
+      AUDIO_BW,
+      FS
     );
 
-    const ifBw = getTransmissionBandwidthHz(activeScheme, msgBw, 0);
+    const ifBw = getIfNoiseBandwidthHz(activeScheme, 0, AUDIO_BW);
 
+    // For Coherent AM verification, keep normalizeAmByIndex: false so DC-removed output is ka*m(t)*cos(dphi)
     const coherentDemod = demodulateSignal(chanOut.received, FS, {
       modulation: activeScheme,
       receiverType: 'coherent',
@@ -70,6 +72,7 @@ export const CoherentAmTab: React.FC = () => {
       freqErrorHz: params.freqErrorHz,
       ifBandwidthHz: ifBw,
       attenuationGain: chanOut.attenuationGain,
+      normalizeAmByIndex: false,
     });
 
     const idealDemod = demodulateSignal(chanOut.cleanReceived, FS, {
@@ -82,11 +85,28 @@ export const CoherentAmTab: React.FC = () => {
       freqErrorHz: 0,
       ifBandwidthHz: ifBw,
       attenuationGain: chanOut.attenuationGain,
+      normalizeAmByIndex: false,
     });
 
     const modSpec = computeSpectrum(modOut.modulated, FS, 'hann');
     const demodSpec = computeSpectrum(coherentDemod.demodulated, FS, 'hann');
 
+    let peakMessage = 0;
+    for (let i = 0; i < message.length; i++) {
+      const a = Math.abs(message[i]);
+      if (a > peakMessage) peakMessage = a;
+    }
+
+    let peakDemod = 0;
+    // Measure steady-state interior peak to exclude edge filter transient
+    const startIdx = Math.floor(N_SAMPLES * 0.1);
+    const endIdx = Math.floor(N_SAMPLES * 0.9);
+    for (let i = startIdx; i < endIdx; i++) {
+      const a = Math.abs(coherentDemod.demodulated[i]);
+      if (a > peakDemod) peakDemod = a;
+    }
+
+    const pMsg = signalPower(message);
     const pRef = signalPower(idealDemod.demodulated);
     const pMeasured = signalPower(coherentDemod.demodulated);
 
@@ -100,7 +120,55 @@ export const CoherentAmTab: React.FC = () => {
     }
     const corr = dot / (Math.sqrt(normOrig * normDemod) || 1);
     const cosPhi = Math.cos((params.phaseErrorDeg * Math.PI) / 180);
-    const gainRatio = pRef > 1e-12 ? Math.sqrt(pMeasured / pRef) : 0;
+
+    // Recovered peak amplitude divided by original message peak amplitude
+    const peakAmpRatio = peakMessage > 1e-12 ? peakDemod / peakMessage : 0;
+    const amIndexMu = params.modIndex * peakMessage;
+
+    const theoreticalPeakRatio =
+      activeScheme === 'am'
+        ? params.modIndex * Math.abs(cosPhi)
+        : activeScheme === 'dsb_sc'
+          ? Math.abs(cosPhi)
+          : 1.0;
+
+    // Power ratio relative to m(t) power (when Δf = 0)
+    const theoreticalPower =
+      activeScheme === 'am'
+        ? pMsg * params.modIndex * params.modIndex * cosPhi * cosPhi
+        : activeScheme === 'dsb_sc'
+          ? pMsg * cosPhi * cosPhi
+          : pMsg;
+
+    // Phase-error sweep curve (-180° to +180°) comparing measured vs theoretical peak amplitude ratio
+    const sweepDeg: number[] = [];
+    const sweepMeas: number[] = [];
+    const sweepTheo: number[] = [];
+    for (let deg = -180; deg <= 180; deg += 15) {
+      const d = demodulateSignal(chanOut.cleanReceived, FS, {
+        modulation: activeScheme,
+        receiverType: 'coherent',
+        carrierFreqHz: params.carrierFreqHz,
+        modIndex: params.modIndex,
+        freqDeviationHz: params.freqDeviationHz,
+        phaseErrorDeg: deg,
+        freqErrorHz: 0,
+        ifBandwidthHz: ifBw,
+        attenuationGain: chanOut.attenuationGain,
+        normalizeAmByIndex: false,
+      });
+      let pk = 0;
+      for (let i = startIdx; i < endIdx; i++) {
+        const a = Math.abs(d.demodulated[i]);
+        if (a > pk) pk = a;
+      }
+      const c = Math.abs(Math.cos((deg * Math.PI) / 180));
+      sweepDeg.push(deg);
+      sweepMeas.push(peakMessage > 1e-12 ? pk / peakMessage : 0);
+      sweepTheo.push(
+        activeScheme === 'am' ? params.modIndex * c : activeScheme === 'dsb_sc' ? c : 1.0
+      );
+    }
 
     return {
       timeMs: timeSec.map((t) => t * 1000),
@@ -111,9 +179,15 @@ export const CoherentAmTab: React.FC = () => {
       demodSpec,
       pMeasured,
       pRef,
+      theoreticalPower,
       corr,
       cosPhi,
-      gainRatio,
+      peakAmpRatio,
+      theoreticalPeakRatio,
+      amIndexMu,
+      sweepDeg,
+      sweepMeas,
+      sweepTheo,
     };
   }, [
     params.inputType,
@@ -137,13 +211,35 @@ export const CoherentAmTab: React.FC = () => {
     [localSim.modSpec.freqsHz]
   );
 
+  const rfMarkers: PlotMarker[] = useMemo(() => {
+    const fcK = params.carrierFreqHz / 1000;
+    const fmK = params.messageFreqHz / 1000;
+    const list: PlotMarker[] = [{ x: fcK, label: `fc=${fcK}k`, color: '#D97706' }];
+    if (params.inputType !== 'audio') {
+      if (activeScheme !== 'ssb_lsb') {
+        list.push({ x: fcK + fmK, label: 'fc+fm', color: '#64748B' });
+      }
+      if (activeScheme !== 'ssb_usb') {
+        list.push({ x: fcK - fmK, label: 'fc−fm', color: '#64748B' });
+      }
+    }
+    return list;
+  }, [params.carrierFreqHz, params.messageFreqHz, params.inputType, activeScheme]);
+
+  const ratioTheoryText =
+    activeScheme === 'am'
+      ? `${localSim.theoreticalPeakRatio.toFixed(3)} (ka·|cos Δφ|)`
+      : activeScheme === 'dsb_sc'
+        ? `${localSim.theoreticalPeakRatio.toFixed(3)} (|cos Δφ|)`
+        : '1.000 (SSB const. pk)';
+
   return (
     <div className="flex flex-col gap-5">
       {/* 1. HERO SCOPE */}
       <Plot
         hero
-        title="Primary Scope: Coherent Detection Output vs. Original Message"
-        subtitle={`LO Phase Error Δφ = ${params.phaseErrorDeg}° · Frequency Offset Δf = ${params.freqErrorHz} Hz`}
+        title="Primary Scope: Coherent Detection Output y(t) vs. Original Message m(t)"
+        subtitle={`LO Phase Error Δφ = ${params.phaseErrorDeg}° · Frequency Offset Δf = ${params.freqErrorHz} Hz · DC removed for AM (μ = ${localSim.amIndexMu.toFixed(2)})`}
         xLabel="Time (ms)"
         yLabel="Amplitude (V)"
         xRange={[0, params.freqErrorHz !== 0 ? 15 : 4]}
@@ -160,35 +256,39 @@ export const CoherentAmTab: React.FC = () => {
       />
 
       {/* 2. DIGITAL READOUT STRIP */}
-      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
+      <section className="border border-slate-200 rounded-md overflow-hidden bg-white grid grid-cols-2 lg:grid-cols-5 divide-y sm:divide-y-0 sm:divide-x divide-slate-200 shadow-2xs">
         <ReadoutCard
-          label="Amplitude Ratio"
-          measured={localSim.gainRatio.toFixed(3)}
-          theory={
-            activeScheme === 'ssb_usb' || activeScheme === 'ssb_lsb'
-              ? '1.000'
-              : `${Math.abs(localSim.cosPhi).toFixed(3)} (|cos Δφ|)`
-          }
+          label="Peak Ratio (Peak y / Peak m)"
+          measured={localSim.peakAmpRatio.toFixed(3)}
+          theory={params.freqErrorHz === 0 ? ratioTheoryText : undefined}
+          note={params.freqErrorHz !== 0 ? 'Relative to m(t) peak (beat)' : 'Relative to m(t) peak'}
         />
         <ReadoutCard
-          label="Recovered Power"
+          label="Recovered Power (1 Ω)"
           measured={localSim.pMeasured.toFixed(4)}
           unit="W"
           theory={
-            activeScheme === 'dsb_sc' && params.freqErrorHz === 0
-              ? `${(localSim.pRef * localSim.cosPhi * localSim.cosPhi).toFixed(4)} W`
-              : `${localSim.pRef.toFixed(4)} W`
+            params.freqErrorHz === 0
+              ? `${localSim.theoreticalPower.toFixed(4)} W`
+              : `${(0.5 * localSim.pRef).toFixed(4)} W`
           }
+          bandwidth="rel. to y(t)"
         />
         <ReadoutCard
-          label="Correlation ρ"
+          label="Normalized Corr. ρ(y, m)"
           measured={localSim.corr.toFixed(3)}
           theory={
             params.freqErrorHz === 0
               ? `${localSim.cosPhi.toFixed(3)} (cos Δφ)`
               : undefined
           }
-          note={params.freqErrorHz !== 0 ? 'Beating at Δf' : undefined}
+          note={params.freqErrorHz !== 0 ? 'Beating at Δf' : 'Relative to m(t)'}
+        />
+        <ReadoutCard
+          label="AM Index (μ = ka·Am)"
+          measured={localSim.amIndexMu.toFixed(2)}
+          theory={activeScheme === 'am' ? `ka=${params.modIndex.toFixed(2)}` : undefined}
+          note={activeScheme === 'am' ? 'AM DC removed' : 'Suppressed carrier'}
         />
         <ReadoutCard
           label="Active Sideband Mode"
@@ -198,7 +298,7 @@ export const CoherentAmTab: React.FC = () => {
       </section>
 
       {/* 3. SLIM HORIZONTAL CONTROL DECK */}
-      <section className="grid grid-cols-1 md:grid-cols-4 gap-5 border-b border-slate-200 pb-4 items-end">
+      <section className="grid grid-cols-1 md:grid-cols-5 gap-5 border-b border-slate-200 pb-4 items-end">
         <SegmentedControl<CoherentScheme>
           label="Linear Modulation"
           value={activeScheme}
@@ -209,6 +309,17 @@ export const CoherentAmTab: React.FC = () => {
             { value: 'ssb_lsb', label: 'SSB-LSB' },
           ]}
           onChange={(v) => updateParams({ modulation: v, receiverType: 'coherent' })}
+        />
+
+        <ParameterSlider
+          label="AM Sensitivity (ka)"
+          value={params.modIndex}
+          min={0.1}
+          max={1.5}
+          step={0.05}
+          unit={`μ=${localSim.amIndexMu.toFixed(2)}`}
+          disabled={activeScheme !== 'am'}
+          onChange={(v) => updateParams({ modIndex: v })}
         />
 
         <ParameterSlider
@@ -246,8 +357,22 @@ export const CoherentAmTab: React.FC = () => {
       {/* 4. SECONDARY SCOPES */}
       <section className="grid grid-cols-1 lg:grid-cols-3 gap-5">
         <Plot
+          title="Peak Amplitude Ratio vs. Phase Error Δφ"
+          subtitle="Measured peak(y)/peak(m) vs. theoretical curve"
+          xLabel="Phase Error Δφ (deg)"
+          yLabel="Amplitude Ratio"
+          xRange={[-180, 180]}
+          yRange={[0, Math.max(1.2, params.modIndex + 0.2)]}
+          markers={[{ x: params.phaseErrorDeg, label: `Δφ=${params.phaseErrorDeg}°`, color: '#059669' }]}
+          series={[
+            { label: 'Measured Ratio', x: localSim.sweepDeg, y: localSim.sweepMeas, color: '#0284C7', lineWidth: 1.7 },
+            { label: 'Theory', x: localSim.sweepDeg, y: localSim.sweepTheo, color: '#D97706', dashed: true, lineWidth: 1.6 },
+          ]}
+        />
+
+        <Plot
           title="Modulated RF Sideband Spectrum"
-          subtitle="Carrier & sideband symmetry"
+          subtitle="Carrier & sideband lines at fc ± fm"
           xLabel="Frequency (kHz)"
           yLabel="Magnitude (dBV)"
           xRange={[
@@ -255,33 +380,15 @@ export const CoherentAmTab: React.FC = () => {
             Math.min(100, params.carrierFreqHz / 1000 + 12),
           ]}
           yRange={[-90, 10]}
-          markers={[
-            {
-              x: params.carrierFreqHz / 1000,
-              label: `fc=${params.carrierFreqHz / 1000}k`,
-              color: '#D97706',
-            },
-          ]}
+          markers={rfMarkers}
           series={[
             { label: 'Modulated |S(f)|', x: freqsKhz, y: localSim.modSpec.magDb, color: '#0284C7', lineWidth: 1.6 },
           ]}
         />
 
         <Plot
-          title="Demodulated Baseband Spectrum"
-          subtitle="Frequency shift by ±Δf"
-          xLabel="Frequency (kHz)"
-          yLabel="Magnitude (dBV)"
-          xRange={[0, 8]}
-          yRange={[-90, 10]}
-          series={[
-            { label: 'Recovered |Y(f)|', x: freqsKhz, y: localSim.demodSpec.magDb, color: '#0284C7', lineWidth: 1.6 },
-          ]}
-        />
-
-        <Plot
           title="Zero-Error Reference vs. Actual"
-          subtitle="20 ms envelope beat inspection"
+          subtitle="20 ms envelope beat inspection (y vs ideal Δφ=0, Δf=0)"
           xLabel="Time (ms)"
           yLabel="Amplitude (V)"
           xRange={[0, 20]}

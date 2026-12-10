@@ -1,6 +1,11 @@
 import { signalPower } from './channel';
-import { computeSpectrum } from './fft';
-import { applyFirZeroPhase, designSincBandpass } from './filters';
+import { besselJ, computeSpectrum } from './fft';
+import {
+  applyFirZeroPhase,
+  computeEmphasisTheoreticalImprovementDb,
+  computeFirEnbwHz,
+  designSincBandpass,
+} from './filters';
 import { AUDIO_BW, SimMetrics, SimParams } from './types';
 
 /**
@@ -77,7 +82,13 @@ export interface MetricsInput {
 
 /**
  * Computes measured power, bandwidth, efficiency, and pre/post-detection SNR
- * from the actual simulated signal buffers alongside textbook theoretical values.
+ * from the actual simulated signal buffers alongside exact textbook theoretical values.
+ *
+ * Definitions:
+ * - Message bandwidth W = 5000 Hz (AUDIO_BW).
+ * - Channel SNR_C = P_T / (N_0 * W) over W.
+ * - Pre-detection IF bandwidth B_T = 2W (AM, DSB-SC), W (SSB), or 2(df_peak + W) (FM).
+ * - Output SNR_o measured over W = 5000 Hz.
  */
 export function computeAllMetrics(inp: MetricsInput): SimMetrics {
   const {
@@ -101,7 +112,6 @@ export function computeAllMetrics(inp: MetricsInput): SimMetrics {
   const sidebandPowerW = Math.max(0, totalPowerW - carrierPowerW);
   const efficiencyPct = totalPowerW > 1e-12 ? (sidebandPowerW / totalPowerW) * 100 : 0;
 
-  // Theoretical power efficiency
   const msgPower = signalPower(message);
   let maxMsgAbs = 0;
   let maxTxMsgAbs = 0;
@@ -115,19 +125,35 @@ export function computeAllMetrics(inp: MetricsInput): SimMetrics {
   const effectiveModIndex = params.modIndex * maxMsgAbs;
   const effectiveBeta =
     (params.freqDeviationHz * maxTxMsgAbs) / Math.max(params.messageFreqHz, 1);
+  const effectiveBetaBw = (params.freqDeviationHz * maxTxMsgAbs) / AUDIO_BW;
 
   let theoreticalEfficiencyPct: number | null = 100;
+  let theoreticalTotalPowerW = 0.5 * msgPower;
+  let theoreticalCarrierPowerW = 0;
+
   if (params.modulation === 'am') {
     const muSqPm = params.modIndex * params.modIndex * msgPower;
     theoreticalEfficiencyPct = (muSqPm / (1 + muSqPm)) * 100;
-  } else if (params.modulation === 'fm') {
-    theoreticalEfficiencyPct = null; // FM constant envelope; sidebands carry info, J_0(beta)^2 in carrier
+    theoreticalCarrierPowerW = 0.5;
+    theoreticalTotalPowerW = 0.5 * (1 + muSqPm);
+  } else if (params.modulation === 'dsb_sc') {
+    theoreticalTotalPowerW = 0.5 * msgPower;
+    theoreticalCarrierPowerW = 0;
+    theoreticalEfficiencyPct = 100;
+  } else if (params.modulation === 'ssb_usb' || params.modulation === 'ssb_lsb') {
+    theoreticalTotalPowerW = msgPower;
+    theoreticalCarrierPowerW = 0;
+    theoreticalEfficiencyPct = 100;
+  } else {
+    theoreticalEfficiencyPct = null;
+    theoreticalTotalPowerW = 0.5;
+    theoreticalCarrierPowerW = 0.5 * Math.pow(besselJ(0, effectiveBeta), 2);
   }
 
   const occupiedBwHz = measureOccupiedBandwidthHz(modulated, fs);
 
-  // Pre-detection SNR measured at the IF bandpass filter output
-  const bpCoeffs = designSincBandpass(ifLowHz, ifHighHz, fs, 161);
+  // Pre-detection SNR measured at the IF bandpass filter output (sharp 3073-tap BPF)
+  const bpCoeffs = designSincBandpass(ifLowHz, ifHighHz, fs, 3073);
   const cleanIf = applyFirZeroPhase(cleanReceived, bpCoeffs);
   const noiseIf = applyFirZeroPhase(noise, bpCoeffs);
 
@@ -139,13 +165,26 @@ export function computeAllMetrics(inp: MetricsInput): SimMetrics {
       ? Infinity
       : 10 * Math.log10(cleanIfPower / noiseIfPower);
 
-  const ifBw = Math.max(200, ifHighHz - ifLowHz);
+  const ifNoiseBandwidthHz = Math.max(200, ifHighHz - ifLowHz);
+  const enbwIf = computeFirEnbwHz(bpCoeffs, fs);
+  void enbwIf;
+
+  // Channel SNR_C = P_rx / (N_0 * W) directly over W = AUDIO_BW
+  const noiseChPower = signalPower(noise);
+  const rxPower = signalPower(cleanReceived);
   const nyquistBw = fs * 0.5;
+  const audioNoiseFactor = AUDIO_BW / nyquistBw; // (N_0 * W) / (N_0 * fs/2)
+
+  const carrierToNoiseRatioGammaDb =
+    !params.awgnEnabled || noiseChPower <= 1e-18
+      ? Infinity
+      : 10 * Math.log10(rxPower / (noiseChPower * audioNoiseFactor));
+
   const theoreticalPreSnrDb = !params.awgnEnabled
     ? Infinity
-    : params.snrDb + 10 * Math.log10(nyquistBw / ifBw);
+    : params.snrDb + 10 * Math.log10(AUDIO_BW / ifNoiseBandwidthHz);
 
-  // Post-detection Output SNR measured from actual demodulator output
+  // Post-detection Output SNR measured over W = 5 kHz
   const residualNoise = new Float64Array(demodulated.length);
   for (let i = 0; i < demodulated.length; i++) {
     residualNoise[i] = demodulated[i] - demodClean[i];
@@ -158,55 +197,81 @@ export function computeAllMetrics(inp: MetricsInput): SimMetrics {
       ? Infinity
       : 10 * Math.log10(Math.max(demodCleanPower, 1e-18) / demodNoisePower);
 
-  // Textbook gamma = P_rx / (N_0 * W_audio), where N_0 = P_noise_ch / (fs/2)
-  const noiseChPower = signalPower(noise);
-  const rxPower = signalPower(cleanReceived);
-  const msgPassBw =
-    params.inputType === 'audio' ? AUDIO_BW : Math.min(AUDIO_BW, Math.max(params.messageFreqHz, 500));
-  void msgPassBw;
-  const audioNoiseFactor = AUDIO_BW / nyquistBw; // N_0 * W / P_noise_ch
-
-  const carrierToNoiseRatioGammaDb =
-    !params.awgnEnabled || noiseChPower <= 1e-18
-      ? Infinity
-      : 10 * Math.log10(rxPower / (noiseChPower * audioNoiseFactor));
+  const isOvermodulatedEnvelope =
+    params.modulation === 'am' &&
+    params.receiverType === 'envelope' &&
+    effectiveModIndex > 1.0 + 1e-6;
 
   let theoreticalOutputSnrDb = Infinity;
-  if (params.awgnEnabled) {
-    const gammaLinear = Math.pow(10, carrierToNoiseRatioGammaDb / 10);
-    if (params.modulation === 'dsb_sc' || params.modulation === 'ssb_usb' || params.modulation === 'ssb_lsb') {
-      // Coherent DSB-SC & SSB: SNR_o = gamma (assuming zero phase error)
+  let theoreticalOutputSnrApplicable = !isOvermodulatedEnvelope;
+
+  if (params.awgnEnabled && theoreticalOutputSnrApplicable) {
+    const snrCLinear = Math.pow(10, params.snrDb / 10);
+    if (
+      params.modulation === 'dsb_sc' ||
+      params.modulation === 'ssb_usb' ||
+      params.modulation === 'ssb_lsb'
+    ) {
       const phaseLoss =
         params.receiverType === 'coherent'
           ? Math.pow(Math.cos((params.phaseErrorDeg * Math.PI) / 180), 2)
           : 1;
-      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(gammaLinear * phaseLoss, 1e-9));
+      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(snrCLinear * phaseLoss, 1e-9));
     } else if (params.modulation === 'am') {
+      // AM envelope or coherent: SNR_o = [mu^2 P_m,norm / (1 + mu^2 P_m,norm)] * SNR_C
+      // Notice ka^2 * P_m == mu^2 * P_m,norm identically for any message amplitude.
       const muSqPm = params.modIndex * params.modIndex * msgPower;
       const eta = muSqPm / (1 + muSqPm);
-      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(eta * gammaLinear, 1e-9));
+      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(eta * snrCLinear, 1e-9));
     } else {
-      // FM: SNR_o = 3 * beta^2 * (P_m / V_p^2) * gamma (above threshold ~10 dB CNR_IF)
-      const normPm = maxTxMsgAbs > 1e-6 ? signalPower(txMessage) / (maxTxMsgAbs * maxTxMsgAbs) : 0.5;
-      const fmGain = 3 * effectiveBeta * effectiveBeta * normPm;
-      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(fmGain * gammaLinear, 1e-9));
+      // FM above threshold: SNR_o = 3 * beta_W^2 * P_m,norm * SNR_C
+      // Normalization: m_norm(t) = txMessage(t) / V_p so P_m,norm = P_tx / V_p^2 (= 0.5 for sine),
+      // and beta_W = (kf * V_p) / W where W = 5 kHz receiver baseband noise bandwidth.
+      const normPm =
+        maxTxMsgAbs > 1e-6 ? signalPower(txMessage) / (maxTxMsgAbs * maxTxMsgAbs) : 0.5;
+      let fmGain = 3 * effectiveBetaBw * effectiveBetaBw * normPm;
+      if (params.preEmphasisEnabled) {
+        const tauSec = (params.emphasisTauUs ?? 75) * 1e-6;
+        const emphGainDb = computeEmphasisTheoreticalImprovementDb(AUDIO_BW, tauSec);
+        fmGain *= Math.pow(10, emphGainDb / 10);
+      }
+      theoreticalOutputSnrDb = 10 * Math.log10(Math.max(fmGain * snrCLinear, 1e-9));
     }
+  } else if (!theoreticalOutputSnrApplicable) {
+    theoreticalOutputSnrDb = NaN;
   }
+
+  const snrImprovementDb =
+    params.awgnEnabled && Number.isFinite(outputSnrDb) ? outputSnrDb - params.snrDb : 0;
+  const theoreticalSnrImprovementDb =
+    params.awgnEnabled &&
+    theoreticalOutputSnrApplicable &&
+    Number.isFinite(theoreticalOutputSnrDb)
+      ? theoreticalOutputSnrDb - params.snrDb
+      : null;
 
   return {
     totalPowerW,
+    theoreticalTotalPowerW,
     carrierPowerW,
+    theoreticalCarrierPowerW,
     sidebandPowerW,
     efficiencyPct,
     theoreticalEfficiencyPct,
     occupiedBwHz,
     theoreticalBwHz,
+    ifNoiseBandwidthHz,
+    messageBandwidthWHz: AUDIO_BW,
     preDetectionSnrDb,
     theoreticalPreSnrDb,
     outputSnrDb,
     theoreticalOutputSnrDb,
+    theoreticalOutputSnrApplicable,
+    snrImprovementDb,
+    theoreticalSnrImprovementDb,
     effectiveModIndex,
     effectiveBeta,
+    effectiveBetaBw,
     carrierToNoiseRatioGammaDb,
   };
 }

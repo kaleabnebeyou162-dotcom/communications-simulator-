@@ -15,6 +15,13 @@ export interface PlotMarker {
   color: string;
 }
 
+export interface PlotRegion {
+  xStart: number;
+  xEnd: number;
+  label: string;
+  color: string;
+}
+
 export interface BarSeries {
   label: string;
   categories: string[];
@@ -48,6 +55,7 @@ interface PlotProps {
   phasor?: PhasorData;
   waterfall?: WaterfallData;
   markers?: PlotMarker[];
+  regions?: PlotRegion[];
   xRange?: [number, number];
   yRange?: [number, number];
   height?: number;
@@ -119,16 +127,25 @@ function scopeHeatmapColor(t: number): [number, number, number] {
  */
 function normalizeScopeColor(color: string): string {
   const c = color.toLowerCase();
-  if (c === '#f59e0b' || c === '#fbbf24' || c === '#f43f5e' || c === '#d97706') {
+  if (c === '#f59e0b' || c === '#fbbf24' || c === '#d97706') {
     return '#D97706';
+  }
+  if (c === '#10b981' || c === '#059669') {
+    return '#059669';
+  }
+  if (c === '#6366f1' || c === '#4f46e5') {
+    return '#4F46E5';
+  }
+  if (c === '#f43f5e' || c === '#dc2626' || c === '#e11d48') {
+    return '#DC2626';
   }
   if (c === '#64748b' || c === '#94a3b8') {
     return '#64748B';
   }
-  if (c === '#10b981') {
-    return '#D97706';
+  if (c === '#00e5ff' || c === '#0284c7' || c === '#0ea5e9') {
+    return '#0284C7';
   }
-  return '#0284C7';
+  return color || '#0284C7';
 }
 
 export const Plot: React.FC<PlotProps> = ({
@@ -141,6 +158,7 @@ export const Plot: React.FC<PlotProps> = ({
   phasor,
   waterfall,
   markers = [],
+  regions = [],
   xRange,
   yRange,
   height,
@@ -455,6 +473,19 @@ export const Plot: React.FC<PlotProps> = ({
       ctx.clip();
 
       if (mode === 'line') {
+        for (const reg of regions) {
+          const rx1 = mapX(Math.max(xMin, Math.min(xMax, reg.xStart)));
+          const rx2 = mapX(Math.max(xMin, Math.min(xMax, reg.xEnd)));
+          if (rx2 > rx1) {
+            ctx.fillStyle = reg.color;
+            ctx.fillRect(rx1, padT, rx2 - rx1, plotH);
+            ctx.font = '10px "JetBrains Mono", monospace';
+            ctx.fillStyle = '#B45309';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'top';
+            ctx.fillText(reg.label, rx1 + 6, padT + 6);
+          }
+        }
         for (const s of series) {
           if (s.x.length === 0) continue;
           const strokeColor = normalizeScopeColor(s.color);
@@ -507,11 +538,22 @@ export const Plot: React.FC<PlotProps> = ({
               ctx.lineTo(px, pyMin);
             }
           } else {
+            let penDown = false;
             for (let i = startIdx; i <= endIdx; i++) {
-              const px = mapX(s.x[i]);
-              const py = mapY(s.y[i]);
-              if (i === startIdx) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
+              const xv = s.x[i];
+              const yv = s.y[i];
+              if (!Number.isFinite(xv) || !Number.isFinite(yv)) {
+                penDown = false;
+                continue;
+              }
+              const px = mapX(xv);
+              const py = mapY(yv);
+              if (!penDown) {
+                ctx.moveTo(px, py);
+                penDown = true;
+              } else {
+                ctx.lineTo(px, py);
+              }
             }
           }
           ctx.stroke();
@@ -638,6 +680,7 @@ export const Plot: React.FC<PlotProps> = ({
     phasor,
     waterfall,
     markers,
+    regions,
     xRange,
     yRange,
     xLabel,

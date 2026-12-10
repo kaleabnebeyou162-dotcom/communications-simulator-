@@ -36,11 +36,12 @@ export interface SimParams {
   phaseErrorDeg: number; // Coherent receiver phase error
   freqErrorHz: number; // Coherent receiver frequency offset
   preEmphasisEnabled: boolean; // FM pre-emphasis / de-emphasis toggle
+  emphasisTauUs: number; // Pre-/de-emphasis time constant in microseconds (default 75 us)
 
   // CHANNEL
   attenuationDb: number;
   awgnEnabled: boolean;
-  snrDb: number; // Channel SNR over Nyquist band (-10 to 60 dB)
+  snrDb: number; // Channel SNR_C = P_T / (N0 * W) over message bandwidth W = 5 kHz (-10 to 60 dB)
 }
 
 export interface SpectrumData {
@@ -59,18 +60,26 @@ export interface HilbertData {
 
 export interface SimMetrics {
   totalPowerW: number;
+  theoreticalTotalPowerW: number;
   carrierPowerW: number;
+  theoreticalCarrierPowerW: number;
   sidebandPowerW: number;
   efficiencyPct: number;
   theoreticalEfficiencyPct: number | null;
   occupiedBwHz: number;
   theoreticalBwHz: number;
+  ifNoiseBandwidthHz: number;
+  messageBandwidthWHz: number;
   preDetectionSnrDb: number;
   theoreticalPreSnrDb: number;
   outputSnrDb: number;
   theoreticalOutputSnrDb: number;
+  theoreticalOutputSnrApplicable: boolean;
+  snrImprovementDb: number;
+  theoreticalSnrImprovementDb: number | null;
   effectiveModIndex: number;
-  effectiveBeta: number;
+  effectiveBeta: number; // Tone modulation index df / fm
+  effectiveBetaBw: number; // Deviation ratio D = df / W
   carrierToNoiseRatioGammaDb: number;
 }
 

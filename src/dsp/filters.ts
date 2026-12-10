@@ -1,4 +1,7 @@
+import { fft } from './fft';
+
 const firCache = new Map<string, Float64Array>();
+const firFftCache = new Map<string, { nFft: number; re: Float64Array; im: Float64Array }>();
 
 function blackmanWindow(i: number, n: number): number {
   const r = i / (n - 1);
@@ -78,26 +81,97 @@ export function designSincBandpass(
 }
 
 /**
+ * Computes exact one-sided equivalent noise bandwidth (Hz) of a real unity-gain FIR filter:
+ * ENBW = (fs / 2) * sum(h[k]^2)
+ */
+export function computeFirEnbwHz(coeffs: Float64Array, fs: number): number {
+  let sumSq = 0;
+  for (let i = 0; i < coeffs.length; i++) {
+    sumSq += coeffs[i] * coeffs[i];
+  }
+  return 0.5 * fs * sumSq;
+}
+
+/**
  * Zero-phase FIR filtering (symmetric center tap alignment with reflected boundary extension)
- * so waveform plots have zero phase/delay skew relative to the original input.
+ * accelerated via radix-2 FFT convolution for high-order sharp filters.
  */
 export function applyFirZeroPhase(signal: Float64Array, coeffs: Float64Array): Float64Array {
   const n = signal.length;
   const m = coeffs.length;
   const half = (m - 1) >> 1;
   const out = new Float64Array(n);
+  if (n === 0 || m === 0) return out;
 
-  for (let i = 0; i < n; i++) {
-    let acc = 0;
-    for (let k = 0; k < m; k++) {
-      let idx = i + k - half;
-      if (idx < 0) idx = -idx;
-      else if (idx >= n) idx = 2 * n - 2 - idx;
-      if (idx < 0) idx = 0;
-      else if (idx >= n) idx = n - 1;
-      acc += signal[idx] * coeffs[k];
+  // Direct convolution for short filters or very small signals
+  if (m < 129 || n < 64) {
+    for (let i = 0; i < n; i++) {
+      let acc = 0;
+      for (let k = 0; k < m; k++) {
+        let idx = i + k - half;
+        if (idx < 0) idx = -idx;
+        else if (idx >= n) idx = 2 * n - 2 - idx;
+        if (idx < 0) idx = 0;
+        else if (idx >= n) idx = n - 1;
+        acc += signal[idx] * coeffs[k];
+      }
+      out[i] = acc;
     }
-    out[i] = acc;
+    return out;
+  }
+
+  // FFT linear convolution with symmetric boundary reflection of `half` samples
+  const extLen = n + 2 * half;
+  const convLen = extLen + m - 1;
+  let nFft = 1;
+  while (nFft < convLen) nFft <<= 1;
+
+  const sigRe = new Float64Array(nFft);
+  const sigIm = new Float64Array(nFft);
+
+  for (let i = 0; i < extLen; i++) {
+    let idx = i - half;
+    if (idx < 0) idx = -idx;
+    else if (idx >= n) idx = 2 * n - 2 - idx;
+    if (idx < 0) idx = 0;
+    else if (idx >= n) idx = n - 1;
+    sigRe[i] = signal[idx];
+  }
+
+  fft(sigRe, sigIm, false);
+
+  // Cache kernel FFT for (m, nFft)
+  let kernelKey = `${nFft}:${m}:`;
+  const mid = (m - 1) >> 1;
+  kernelKey += `${coeffs[0].toFixed(8)}:${coeffs[mid].toFixed(8)}:${coeffs[mid >> 1].toFixed(8)}`;
+  let kSpec = firFftCache.get(kernelKey);
+  if (!kSpec) {
+    const kRe = new Float64Array(nFft);
+    const kIm = new Float64Array(nFft);
+    kRe.set(coeffs);
+    fft(kRe, kIm, false);
+    kSpec = { nFft, re: kRe, im: kIm };
+    if (firFftCache.size > 128) firFftCache.clear();
+    firFftCache.set(kernelKey, kSpec);
+  }
+
+  const kRe = kSpec.re;
+  const kIm = kSpec.im;
+  for (let k = 0; k < nFft; k++) {
+    const a = sigRe[k];
+    const b = sigIm[k];
+    const c = kRe[k];
+    const d = kIm[k];
+    sigRe[k] = a * c - b * d;
+    sigIm[k] = a * d + b * c;
+  }
+
+  fft(sigRe, sigIm, true);
+
+  // Valid zero-phase indices begin at 2 * half
+  const offset = 2 * half;
+  for (let i = 0; i < n; i++) {
+    out[i] = sigRe[offset + i];
   }
   return out;
 }
@@ -169,8 +243,8 @@ export function applyZeroPhaseBiquadLowpass(
 }
 
 /**
- * Standard FM 75 us Pre-Emphasis filter:
- * H_pe(s) = (1 + s * tau) / (1 + s * tau2), where tau = 75 us (f1 = 2122 Hz),
+ * Standard FM Pre-Emphasis filter:
+ * H_pe(s) = (1 + s * tau) / (1 + s * tau2), where tau = 75 us (default, f1 = 2122 Hz),
  * and upper pole f2 = 25 kHz keeps high-frequency gain finite at fs = 200 kHz.
  */
 export function applyPreEmphasis(
@@ -203,8 +277,8 @@ export function applyPreEmphasis(
 }
 
 /**
- * Standard FM 75 us De-Emphasis filter:
- * H_de(s) = 1 / (1 + s * tau) via bilinear transform.
+ * Standard FM De-Emphasis filter:
+ * H_de(s) = (1 + s * tau2) / (1 + s * tau) via bilinear transform.
  */
 export function applyDeEmphasis(
   signal: Float64Array,
@@ -236,7 +310,7 @@ export function applyDeEmphasis(
 }
 
 /**
- * Computes exact magnitude response (in dB) of the 75 us pre-emphasis and de-emphasis filters.
+ * Computes exact magnitude response (in dB) of the pre-emphasis and de-emphasis filters.
  */
 export function computeEmphasisResponseDb(
   freqsHz: Float64Array,
@@ -256,4 +330,29 @@ export function computeEmphasisResponseDb(
     combinedDb[i] = preDb[i] + deDb[i];
   }
   return { preDb, deDb, combinedDb };
+}
+
+/**
+ * Exact theoretical FM SNR improvement (dB) of de-emphasis filter over [0, W]:
+ *   G_de = (int_0^W f^2 df) / (int_0^W f^2 |H_de(f)|^2 df)
+ */
+export function computeEmphasisTheoreticalImprovementDb(
+  bwHz: number,
+  tauSec = 75e-6
+): number {
+  const tau2 = 1 / (2 * Math.PI * 25_000);
+  const steps = 1000;
+  const df = bwHz / steps;
+  let num = 0;
+  let den = 0;
+  for (let i = 0; i <= steps; i++) {
+    const f = i * df;
+    const weight = i === 0 || i === steps ? 0.5 : 1.0;
+    const w = 2 * Math.PI * f;
+    const magDeSq = (1 + (w * tau2) ** 2) / (1 + (w * tauSec) ** 2);
+    const fSq = f * f;
+    num += weight * fSq;
+    den += weight * fSq * magDeSq;
+  }
+  return 10 * Math.log10(Math.max(num / (den || 1e-18), 1));
 }
