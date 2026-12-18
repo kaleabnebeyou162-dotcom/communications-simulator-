@@ -22,6 +22,9 @@ import {
   runSimulationFrame,
 } from '../dsp';
 
+export const DEFAULT_AUDIO_URL = '/assets/media/default_audio.mp3';
+export const DEFAULT_VIDEO_URL = '/assets/media/default_video.mp4';
+
 interface SimulationContextValue {
   activeTab: TabId;
   setActiveTab: (tab: TabId) => void;

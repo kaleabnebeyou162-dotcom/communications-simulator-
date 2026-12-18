@@ -224,12 +224,12 @@ export function computeAllMetrics(inp: MetricsInput): SimMetrics {
       const eta = muSqPm / (1 + muSqPm);
       theoreticalOutputSnrDb = 10 * Math.log10(Math.max(eta * snrCLinear, 1e-9));
     } else {
-      // FM above threshold: SNR_o = 3 * beta_W^2 * P_m,norm * SNR_C
-      // Normalization: m_norm(t) = txMessage(t) / V_p so P_m,norm = P_tx / V_p^2 (= 0.5 for sine),
-      // and beta_W = (kf * V_p) / W where W = 5 kHz receiver baseband noise bandwidth.
-      const normPm =
-        maxTxMsgAbs > 1e-6 ? signalPower(txMessage) / (maxTxMsgAbs * maxTxMsgAbs) : 0.5;
-      let fmGain = 3 * effectiveBetaBw * effectiveBetaBw * normPm;
+      // FM above threshold: SNR_o = 3 * (kf^2 * P_m / W^2) * G_de * SNR_C
+      // Because H_pe(f) * H_de(f) = 1, recovered signal power is P_m (from `message`,
+      // not pre-emphasized `txMessage`), and de-emphasis reduces noise power by G_de.
+      const msgBetaBw = (params.freqDeviationHz * maxMsgAbs) / AUDIO_BW;
+      const normPm = maxMsgAbs > 1e-6 ? msgPower / (maxMsgAbs * maxMsgAbs) : 0.5;
+      let fmGain = 3 * msgBetaBw * msgBetaBw * normPm;
       if (params.preEmphasisEnabled) {
         const tauSec = (params.emphasisTauUs ?? 75) * 1e-6;
         const emphGainDb = computeEmphasisTheoreticalImprovementDb(AUDIO_BW, tauSec);

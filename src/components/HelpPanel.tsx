@@ -37,7 +37,7 @@ export const TAB_GUIDE: Record<
     checks: [
       'At Δφ = 90°, DSB-SC and AM undergo complete quadrature nulling.',
       'For SSB at Δφ = 90°, amplitude ratio remains 1.000 while waveform becomes ±m̂(t).',
-      'Compare the Amplitude Ratio vs Δφ sweep curve against |cos(Δφ)|.',
+      'Compare the Amplitude Ratio vs Δφ sweep curve against |cos(Δφ)| (normalized ρ = ±1 for AM/DSB-SC, cos Δφ for SSB).',
     ],
   },
   fm_bessel: {
@@ -76,7 +76,7 @@ export const TAB_GUIDE: Record<
     title: 'FM Threshold & Pre-/De-Emphasis',
     summary:
       'Sweep FM vs AM envelope across SNR_C to pinpoint the FM threshold knee below ~10 dB IF CNR, and test selectable τ (default 75 µs) pre-/de-emphasis improvement.',
-    formula: 'SNR_o,FM = 3β_W² Pm,norm SNR_C,  G_pe = (W/f1)³ / [3((W/f1) − arctan(W/f1))]',
+    formula: 'SNR_o,FM = 3β_W² Pm,norm SNR_C,  G_pe = (∫₀^W f² df) / (∫₀^W f² |H_de(f)|² df)  [f₁ = 1/2πτ, f₂ = 25 kHz]',
     checks: [
       'Inspect the SNR sweep to locate where measured FM departs (>1 dB) from the 3β_W² line.',
       'Compare FM against AM Envelope across the threshold region.',

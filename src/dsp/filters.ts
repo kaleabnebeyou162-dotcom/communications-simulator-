@@ -1,7 +1,10 @@
 import { fft } from './fft';
 
 const firCache = new Map<string, Float64Array>();
-const firFftCache = new Map<string, { nFft: number; re: Float64Array; im: Float64Array }>();
+const firFftCache = new WeakMap<
+  Float64Array,
+  Map<number, { nFft: number; re: Float64Array; im: Float64Array }>
+>();
 
 function blackmanWindow(i: number, n: number): number {
   const r = i / (n - 1);
@@ -140,19 +143,20 @@ export function applyFirZeroPhase(signal: Float64Array, coeffs: Float64Array): F
 
   fft(sigRe, sigIm, false);
 
-  // Cache kernel FFT for (m, nFft)
-  let kernelKey = `${nFft}:${m}:`;
-  const mid = (m - 1) >> 1;
-  kernelKey += `${coeffs[0].toFixed(8)}:${coeffs[mid].toFixed(8)}:${coeffs[mid >> 1].toFixed(8)}`;
-  let kSpec = firFftCache.get(kernelKey);
+  // Cache kernel FFT directly by coeffs reference and nFft (collision-free)
+  let bySize = firFftCache.get(coeffs);
+  if (!bySize) {
+    bySize = new Map();
+    firFftCache.set(coeffs, bySize);
+  }
+  let kSpec = bySize.get(nFft);
   if (!kSpec) {
     const kRe = new Float64Array(nFft);
     const kIm = new Float64Array(nFft);
     kRe.set(coeffs);
     fft(kRe, kIm, false);
     kSpec = { nFft, re: kRe, im: kIm };
-    if (firFftCache.size > 128) firFftCache.clear();
-    firFftCache.set(kernelKey, kSpec);
+    bySize.set(nFft, kSpec);
   }
 
   const kRe = kSpec.re;
@@ -264,8 +268,9 @@ export function applyPreEmphasis(
   const na1 = a1 / a0;
 
   const out = new Float64Array(signal.length);
-  let x1 = 0;
-  let y1 = 0;
+  const initVal = signal.length > 0 ? signal[0] : 0;
+  let x1 = initVal;
+  let y1 = initVal;
   for (let i = 0; i < signal.length; i++) {
     const x0 = signal[i];
     const y0 = nb0 * x0 + nb1 * x1 - na1 * y1;
@@ -297,8 +302,9 @@ export function applyDeEmphasis(
   const na1 = a1 / a0;
 
   const out = new Float64Array(signal.length);
-  let x1 = 0;
-  let y1 = 0;
+  const initVal = signal.length > 0 ? signal[0] : 0;
+  let x1 = initVal;
+  let y1 = initVal;
   for (let i = 0; i < signal.length; i++) {
     const x0 = signal[i];
     const y0 = nb0 * x0 + nb1 * x1 - na1 * y1;

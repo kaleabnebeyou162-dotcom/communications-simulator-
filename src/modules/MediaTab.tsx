@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Film, Image as ImageIcon, Music, Pause, Play, Sparkles } from 'lucide-react';
+import { Film, Music, Pause, Play } from 'lucide-react';
 import {
   AUDIO_BW,
   FS,
@@ -8,33 +8,17 @@ import {
   prepareAudioForSimulation,
   processAudioThroughSystem,
 } from '../dsp';
-import { useSimulation } from '../state/SimulationContext';
+import {
+  DEFAULT_AUDIO_URL,
+  DEFAULT_VIDEO_URL,
+  useSimulation,
+} from '../state/SimulationContext';
 import { Plot } from '../components/Plot';
 import { ParameterSlider, ReadoutCard, SegmentedControl } from '../components/Controls';
 import type { VideoFrameSimResult, WorkerRequest, WorkerResponse } from '../workers/dspWorker';
 
 const FRAME_W = 64;
 const FRAME_H = 64;
-
-function generateTestPattern64x64(): Uint8ClampedArray {
-  const pixels = new Uint8ClampedArray(FRAME_W * FRAME_H);
-  for (let y = 0; y < FRAME_H; y++) {
-    for (let x = 0; x < FRAME_W; x++) {
-      // Test card: circle target, diagonal ramp, and resolution bars
-      const dx = x - 32;
-      const dy = y - 28;
-      const r = Math.hypot(dx, dy);
-      let val = 40 + (x / FRAME_W) * 140;
-      if (r < 18 && r > 12) val = 235;
-      else if (r <= 12) val = 20 + 180 * (0.5 + 0.5 * Math.cos(r * 0.9));
-      if (y > 50) {
-        val = ((x >> 2) % 2 === 0) ? 230 : 25;
-      }
-      pixels[y * FRAME_W + x] = Math.max(0, Math.min(255, Math.round(val)));
-    }
-  }
-  return pixels;
-}
 
 function drawGrayscaleToCanvas(canvas: HTMLCanvasElement | null, pixels: Uint8ClampedArray | null) {
   if (!canvas || !pixels) return;
@@ -59,7 +43,6 @@ export const MediaTab: React.FC = () => {
     setModulationScheme,
     audioClip,
     setAudioClip,
-    loadSyntheticTestClip,
     playingTrack,
     playSamples,
     stopPlayback,
@@ -79,12 +62,12 @@ export const MediaTab: React.FC = () => {
 
   // Video frame reconstruction states
   const [videoDurationSec, setVideoDurationSec] = useState<number>(0);
-  const [frameTimeSec, setFrameTimeSec] = useState<number>(0.5);
+  const [frameTimeSec, setFrameTimeSec] = useState<number>(1.0);
   const [sourcePixels, setSourcePixels] = useState<Uint8ClampedArray | null>(null);
   const [frameSimResult, setFrameSimResult] = useState<VideoFrameSimResult | null>(null);
   const [frameProgress, setFrameProgress] = useState<number>(0);
   const [isFrameProcessing, setIsFrameProcessing] = useState<boolean>(false);
-  const [frameSourceLabel, setFrameSourceLabel] = useState<string>('No frame loaded');
+  const [frameSourceLabel, setFrameSourceLabel] = useState<string>('Loading default video...');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const frameExtractVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -92,6 +75,8 @@ export const MediaTab: React.FC = () => {
   const recCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const workerRef = useRef<Worker | null>(null);
   const frameReqIdRef = useRef<number>(0);
+  const autoLoadedRef = useRef<boolean>(false);
+  const lastResetRef = useRef<number>(resetCounter);
 
   // Setup Web Worker for video frame reconstruction
   useEffect(() => {
@@ -118,16 +103,156 @@ export const MediaTab: React.FC = () => {
     };
   }, []);
 
+  // Extract 64x64 grayscale frame from a video URL at timeSec
+  const extractFrameFromVideo = useCallback(async (videoUrl: string, timeSec: number) => {
+    const vid = frameExtractVideoRef.current ?? document.createElement('video');
+    frameExtractVideoRef.current = vid;
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.crossOrigin = 'anonymous';
+    if (vid.src !== new URL(videoUrl, window.location.origin).href) {
+      vid.src = videoUrl;
+      await new Promise<void>((resolve, reject) => {
+        const onLoaded = () => {
+          vid.removeEventListener('loadeddata', onLoaded);
+          vid.removeEventListener('error', onErr);
+          resolve();
+        };
+        const onErr = () => {
+          vid.removeEventListener('loadeddata', onLoaded);
+          vid.removeEventListener('error', onErr);
+          reject(new Error('Could not decode video frame.'));
+        };
+        vid.addEventListener('loadeddata', onLoaded);
+        vid.addEventListener('error', onErr);
+      });
+    }
+    const dur = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration : 4.0;
+    const clampedT = Math.max(0, Math.min(Math.max(0, dur - 0.05), timeSec));
+    await new Promise<void>((resolve) => {
+      const onSeeked = () => {
+        vid.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      vid.addEventListener('seeked', onSeeked);
+      vid.currentTime = clampedT;
+    });
+
+    const off = document.createElement('canvas');
+    off.width = FRAME_W;
+    off.height = FRAME_H;
+    const octx = off.getContext('2d');
+    if (!octx) return;
+    octx.drawImage(vid, 0, 0, FRAME_W, FRAME_H);
+    const rgba = octx.getImageData(0, 0, FRAME_W, FRAME_H).data;
+    const gray = new Uint8ClampedArray(FRAME_W * FRAME_H);
+    for (let i = 0; i < gray.length; i++) {
+      const j = i * 4;
+      // ITU-R BT.601 luminance
+      gray[i] = Math.round(0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2]);
+    }
+    setSourcePixels(gray);
+    setFrameSourceLabel(`Video frame @ ${clampedT.toFixed(2)} s (${FRAME_W}×${FRAME_H})`);
+  }, []);
+
+  // Load bundled default audio or default video from /assets/media/
+  const loadBundledMedia = useCallback(
+    async (kind: 'audio' | 'video') => {
+      const url = kind === 'video' ? DEFAULT_VIDEO_URL : DEFAULT_AUDIO_URL;
+      const name =
+        kind === 'video'
+          ? 'Default Demo Video (4.0 s H.264/AAC)'
+          : 'Default Harmonic Audio (4.0 s MP3)';
+      setErrorMsg(null);
+      setStatusMsg(`Loading ${name}...`);
+      stopPlayback();
+
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} while loading ${url}`);
+        const arrayBuf = await resp.arrayBuffer();
+
+        let durSec = 4.0;
+        if (kind === 'video') {
+          durSec = await new Promise<number>((resolve) => {
+            const vid = document.createElement('video');
+            vid.preload = 'metadata';
+            vid.onloadedmetadata = () =>
+              resolve(Number.isFinite(vid.duration) ? vid.duration : 4.0);
+            vid.onerror = () => resolve(4.0);
+            vid.src = url;
+          });
+          setVideoDurationSec(durSec);
+          setFrameTimeSec(1.2);
+        }
+
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        let decoded: AudioBuffer | null = null;
+        try {
+          decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+        } finally {
+          await ctx.close();
+        }
+
+        if (decoded) {
+          const len = decoded.length;
+          const mono = new Float32Array(len);
+          const numCh = decoded.numberOfChannels;
+          for (let ch = 0; ch < numCh; ch++) {
+            const data = decoded.getChannelData(ch);
+            for (let i = 0; i < len; i++) mono[i] += data[i] / numCh;
+          }
+          const resampled200k = prepareAudioForSimulation(mono, decoded.sampleRate);
+
+          setAudioClip({
+            name,
+            sourceType: kind,
+            durationSec: decoded.duration,
+            originalSampleRate: decoded.sampleRate,
+            originalSamples: mono,
+            resampled200k,
+            videoUrl: kind === 'video' ? url : undefined,
+          });
+        }
+
+        if (kind === 'video') {
+          await extractFrameFromVideo(url, 1.2);
+        }
+        setStatusMsg(null);
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? `Could not load default ${kind}: ${err.message}` : `Failed to load default ${kind}.`
+        );
+        setStatusMsg(null);
+      }
+    },
+    [extractFrameFromVideo, setAudioClip, stopPlayback]
+  );
+
+  // Auto-load default video once on first entry if user hasn't uploaded anything
   useEffect(() => {
-    setErrorMsg(null);
-    setStatusMsg(null);
-    setProcessed(null);
-    setSourcePixels(null);
-    setFrameSimResult(null);
-    setVideoDurationSec(0);
-    setFrameTimeSec(0.5);
-    setFrameSourceLabel('No frame loaded');
-  }, [resetCounter]);
+    if (!autoLoadedRef.current) {
+      autoLoadedRef.current = true;
+      if (!audioClip) {
+        void loadBundledMedia('video');
+      } else if (audioClip.sourceType === 'video' && audioClip.videoUrl) {
+        setVideoDurationSec(audioClip.durationSec);
+        void extractFrameFromVideo(audioClip.videoUrl, frameTimeSec);
+      }
+    }
+  }, [audioClip, loadBundledMedia, extractFrameFromVideo, frameTimeSec]);
+
+  // On global Reset, restore default video clip cleanly
+  useEffect(() => {
+    if (resetCounter !== lastResetRef.current) {
+      lastResetRef.current = resetCounter;
+      setErrorMsg(null);
+      void loadBundledMedia('video');
+    }
+  }, [resetCounter, loadBundledMedia]);
 
   // Process audio track whenever audioClip or params change
   useEffect(() => {
@@ -170,51 +295,7 @@ export const MediaTab: React.FC = () => {
     };
   }, [audioClip, params]);
 
-  // Extract 64x64 grayscale frame from uploaded video at frameTimeSec
-  const extractFrameFromVideo = useCallback(
-    async (videoUrl: string, timeSec: number) => {
-      const vid =
-        frameExtractVideoRef.current ?? document.createElement('video');
-      frameExtractVideoRef.current = vid;
-      vid.muted = true;
-      vid.playsInline = true;
-      if (vid.src !== videoUrl) {
-        vid.src = videoUrl;
-        await new Promise<void>((resolve, reject) => {
-          vid.onloadeddata = () => resolve();
-          vid.onerror = () => reject(new Error('Could not decode video frame.'));
-        });
-      }
-      const clampedT = Math.max(0, Math.min(Math.max(0, vid.duration - 0.05), timeSec));
-      await new Promise<void>((resolve) => {
-        const onSeeked = () => {
-          vid.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        vid.addEventListener('seeked', onSeeked);
-        vid.currentTime = clampedT;
-      });
-
-      const off = document.createElement('canvas');
-      off.width = FRAME_W;
-      off.height = FRAME_H;
-      const octx = off.getContext('2d');
-      if (!octx) return;
-      octx.drawImage(vid, 0, 0, FRAME_W, FRAME_H);
-      const rgba = octx.getImageData(0, 0, FRAME_W, FRAME_H).data;
-      const gray = new Uint8ClampedArray(FRAME_W * FRAME_H);
-      for (let i = 0; i < gray.length; i++) {
-        const j = i * 4;
-        // ITU-R BT.601 luminance
-        gray[i] = Math.round(0.299 * rgba[j] + 0.587 * rgba[j + 1] + 0.114 * rgba[j + 2]);
-      }
-      setSourcePixels(gray);
-      setFrameSourceLabel(`Video frame @ ${clampedT.toFixed(2)} s (${FRAME_W}×${FRAME_H})`);
-    },
-    []
-  );
-
-  // Trigger video frame extraction when timestamp slider changes for an uploaded video
+  // Re-extract frame when timestamp slider changes for an active video
   useEffect(() => {
     if (audioClip?.sourceType === 'video' && audioClip.videoUrl) {
       void extractFrameFromVideo(audioClip.videoUrl, frameTimeSec);
@@ -258,9 +339,10 @@ export const MediaTab: React.FC = () => {
 
     let objectUrl: string | undefined;
     try {
+      let durSec = 0;
       if (kind === 'video') {
         objectUrl = URL.createObjectURL(file);
-        const durationSec = await new Promise<number>((resolve, reject) => {
+        durSec = await new Promise<number>((resolve, reject) => {
           const vid = document.createElement('video');
           vid.preload = 'metadata';
           vid.onloadedmetadata = () => resolve(vid.duration);
@@ -268,16 +350,14 @@ export const MediaTab: React.FC = () => {
           vid.src = objectUrl!;
         });
 
-        if (!Number.isFinite(durationSec) || durationSec > 30.0) {
+        if (!Number.isFinite(durSec) || durSec > 30.0) {
           URL.revokeObjectURL(objectUrl);
-          setErrorMsg(
-            `Video is ${durationSec.toFixed(1)} s — maximum allowed length is 30.0 s.`
-          );
+          setErrorMsg(`Video is ${durSec.toFixed(1)} s — maximum allowed length is 30.0 s.`);
           setStatusMsg(null);
           return;
         }
-        setVideoDurationSec(durationSec);
-        setFrameTimeSec(Math.min(0.5, durationSec * 0.25));
+        setVideoDurationSec(durSec);
+        setFrameTimeSec(Math.min(0.5, durSec * 0.25));
       }
 
       const arrayBuf = await file.arrayBuffer();
@@ -290,7 +370,6 @@ export const MediaTab: React.FC = () => {
         decoded = await ctx.decodeAudioData(arrayBuf);
       } catch (audioErr) {
         if (kind === 'audio') throw audioErr;
-        // Video might have no audio track; continue with silent dummy buffer so frame reconstruction works
         decoded = null;
       } finally {
         await ctx.close();
@@ -327,7 +406,7 @@ export const MediaTab: React.FC = () => {
           videoUrl: objectUrl,
         });
       } else if (kind === 'video') {
-        const dur = Math.max(1.0, videoDurationSec || 2.0);
+        const dur = Math.max(1.0, durSec || 2.0);
         const silent = new Float32Array(Math.floor(48000 * dur));
         setAudioClip({
           name: file.name,
@@ -341,7 +420,7 @@ export const MediaTab: React.FC = () => {
       }
 
       if (kind === 'video' && objectUrl) {
-        await extractFrameFromVideo(objectUrl, Math.min(0.5, videoDurationSec * 0.25));
+        await extractFrameFromVideo(objectUrl, Math.min(0.5, durSec * 0.25));
       }
 
       updateParams({ inputType: 'audio' });
@@ -404,7 +483,7 @@ export const MediaTab: React.FC = () => {
         subtitle={
           audioClip
             ? `${audioClip.name} · Processed through ${params.modulation.toUpperCase()} + AWGN`
-            : 'Upload an audio/video clip or load the 3 s harmonic test clip below'
+            : 'Loading built-in default audio & video...'
         }
         xLabel="Time (ms)"
         yLabel="Normalized Amplitude"
@@ -426,7 +505,7 @@ export const MediaTab: React.FC = () => {
                   lineWidth: 1.4,
                 },
               ]
-            : [{ label: 'Idle Scope (0 V)', x: emptyTime, y: emptyWave, color: '#0284C7', lineWidth: 1.2 }]
+            : [{ label: 'Loading...', x: emptyTime, y: emptyWave, color: '#0284C7', lineWidth: 1.2 }]
         }
       />
 
@@ -436,7 +515,7 @@ export const MediaTab: React.FC = () => {
           label="Clip Duration"
           measured={audioClip ? audioClip.durationSec.toFixed(2) : '0.00'}
           unit="s"
-          note={audioClip ? audioClip.name : 'No media loaded'}
+          note={audioClip ? audioClip.name : 'Loading default...'}
         />
         <ReadoutCard
           label="Active DSP Chain"
@@ -494,7 +573,7 @@ export const MediaTab: React.FC = () => {
         </div>
       </section>
 
-      {/* 3. SLIM HORIZONTAL UPLOAD / SOURCE DECK */}
+      {/* 3. SLIM HORIZONTAL UPLOAD / DEFAULT MEDIA DECK */}
       <section className="grid grid-cols-1 md:grid-cols-3 gap-5 border-b border-slate-200 pb-4 items-center">
         <label className="flex items-center gap-3 py-2 border-b border-dashed border-slate-300 hover:border-sky-600 transition-colors cursor-pointer">
           <Music className="w-4 h-4 text-sky-700 shrink-0" />
@@ -532,31 +611,25 @@ export const MediaTab: React.FC = () => {
 
         <div className="flex items-center justify-between gap-3 py-2 border-b border-slate-200">
           <div className="min-w-0">
-            <div className="text-xs font-medium text-slate-900 truncate">Built-in Test Media</div>
-            <div className="text-[11px] text-slate-500 truncate">3 s Audio or 64×64 Test Frame</div>
+            <div className="text-xs font-medium text-slate-900 truncate">Built-in Samples</div>
+            <div className="text-[11px] text-slate-500 truncate">4.0 s Audio &amp; 4.0 s Video</div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => {
-                loadSyntheticTestClip();
-                updateParams({ inputType: 'audio' });
-              }}
+              onClick={() => void loadBundledMedia('audio')}
               className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono text-sky-700 border border-sky-600/40 bg-sky-50 rounded hover:bg-sky-100 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <Sparkles className="w-3 h-3" />
-              <span>3s Audio</span>
+              <Music className="w-3 h-3" />
+              <span>Default Audio</span>
             </button>
             <button
               type="button"
-              onClick={() => {
-                setSourcePixels(generateTestPattern64x64());
-                setFrameSourceLabel('Synthetic 64×64 Test Card');
-              }}
+              onClick={() => void loadBundledMedia('video')}
               className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-mono text-amber-700 border border-amber-600/40 bg-amber-50 rounded hover:bg-amber-100 transition-colors cursor-pointer whitespace-nowrap"
             >
-              <ImageIcon className="w-3 h-3" />
-              <span>64×64 Frame</span>
+              <Film className="w-3 h-3" />
+              <span>Default Video</span>
             </button>
           </div>
         </div>
@@ -573,7 +646,7 @@ export const MediaTab: React.FC = () => {
               Video Frame Reconstruction (64×64 Grayscale Raster → Analog Channel → Demod)
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              {frameSourceLabel} · Adjust Channel SNR_C or Modulation below to watch noise &amp; PSNR in real time.
+              {frameSourceLabel} · Scrub timestamp or vary Channel SNR_C / Modulation to observe analog snow &amp; PSNR.
             </p>
           </div>
           {isFrameProcessing && (
@@ -612,14 +685,14 @@ export const MediaTab: React.FC = () => {
               label="Video Frame Timestamp"
               value={frameTimeSec}
               min={0}
-              max={Math.max(0.1, videoDurationSec - 0.05)}
+              max={Math.max(0.1, videoDurationSec - 0.1)}
               step={0.1}
               unit="s"
               onChange={setFrameTimeSec}
             />
           ) : (
             <div className="text-[11px] text-slate-500 font-mono border-b border-slate-200 pb-1.5">
-              Upload a video ≤ 30 s to scrub timestamps, or use 64×64 Frame.
+              Click Default Video or upload a video ≤ 30 s to scrub timestamps.
             </div>
           )}
         </div>
@@ -627,7 +700,9 @@ export const MediaTab: React.FC = () => {
         {sourcePixels ? (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-center pt-1">
             <div className="flex flex-col items-center gap-1.5">
-              <span className="text-xs font-semibold text-slate-800">Original Frame (64×64 Grayscale)</span>
+              <span className="text-xs font-semibold text-slate-800">
+                Original Frame (64×64 Grayscale)
+              </span>
               <canvas
                 ref={origCanvasRef}
                 width={FRAME_W}
@@ -655,7 +730,9 @@ export const MediaTab: React.FC = () => {
                 label="Reconstructed PSNR"
                 measured={frameSimResult ? frameSimResult.psnrDb.toFixed(2) : '—'}
                 unit={frameSimResult ? 'dB' : ''}
-                note={frameSimResult ? `MSE = ${frameSimResult.mse.toFixed(1)}` : 'Running worker...'}
+                note={
+                  frameSimResult ? `MSE = ${frameSimResult.mse.toFixed(1)}` : 'Running worker...'
+                }
               />
               <ReadoutCard
                 label="Raster Channel Output SNR"
@@ -675,7 +752,7 @@ export const MediaTab: React.FC = () => {
           </div>
         ) : (
           <div className="py-5 text-center text-xs text-slate-500 font-mono">
-            Upload a video (≤ 30 s) or click <span className="text-amber-700 font-semibold">64×64 Frame</span> above to transmit an image frame through the analog channel.
+            Preparing default video frame...
           </div>
         )}
       </section>
@@ -714,7 +791,7 @@ export const MediaTab: React.FC = () => {
           {audioClip?.sourceType === 'video' && audioClip.videoUrl && (
             <div className="flex flex-col gap-1.5">
               <div className="flex items-baseline justify-between">
-                <h4 className="text-xs font-semibold text-slate-900">Uploaded Video Monitor</h4>
+                <h4 className="text-xs font-semibold text-slate-900">Video Monitor</h4>
                 <span className="text-[11px] text-slate-500">
                   Muted when auditioning recovered DSP audio
                 </span>
@@ -723,6 +800,7 @@ export const MediaTab: React.FC = () => {
                 ref={videoRef}
                 src={audioClip.videoUrl}
                 controls
+                playsInline
                 className="w-full h-[215px] rounded border border-slate-300 bg-slate-950 object-contain"
               />
             </div>

@@ -403,7 +403,12 @@ export const SimulatorTab: React.FC = () => {
               { value: 'pulse', label: 'Pulse' },
               { value: 'audio', label: 'Audio' },
             ]}
-            onChange={(val) => updateParams({ inputType: val })}
+            onChange={(val) => {
+              if (val === 'audio' && !audioClip) {
+                loadSyntheticTestClip();
+              }
+              updateParams({ inputType: val });
+            }}
           />
 
           {params.inputType !== 'audio' ? (
@@ -427,14 +432,14 @@ export const SimulatorTab: React.FC = () => {
                   onClick={loadSyntheticTestClip}
                   className="text-[11px] font-mono text-sky-700 hover:underline cursor-pointer"
                 >
-                  Load 3s Tone
+                  Default Audio
                 </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab('media')}
                   className="text-[11px] font-mono text-amber-700 hover:underline cursor-pointer"
                 >
-                  Upload
+                  Media Lab
                 </button>
               </div>
             </div>

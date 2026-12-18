@@ -47,11 +47,16 @@ export const FmBesselTab: React.FC = () => {
       const samplePeak = (fTarget: number) => {
         if (fTarget <= 0 || fTarget >= FS / 2) return 0;
         const centerBin = Math.round(fTarget / df);
-        let maxVal = 0;
-        for (let b = Math.max(0, centerBin - 2); b <= Math.min(spec.magLinear.length - 1, centerBin + 2); b++) {
-          if (spec.magLinear[b] > maxVal) maxVal = spec.magLinear[b];
+        let energy = 0;
+        for (
+          let b = Math.max(1, centerBin - 2);
+          b <= Math.min(spec.magLinear.length - 2, centerBin + 2);
+          b++
+        ) {
+          energy += spec.magLinear[b] * spec.magLinear[b];
         }
-        return maxVal;
+        // Hann window equivalent noise bandwidth is exactly 1.5 bins
+        return Math.sqrt(energy / 1.5);
       };
 
       const measVal =

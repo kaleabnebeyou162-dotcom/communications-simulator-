@@ -108,6 +108,8 @@ export const LinkBudgetTab: React.FC = () => {
     const snrDb = rxPowerDbm - totalNoiseDbm;
     const linkMarginDb = snrDb - requiredSnrDb;
     const cn0DbHz = rxPowerDbm - (10 * Math.log10(BOLTZMANN_K * T0_KELVIN * 1000) + activeNfDb);
+    const maxFsplDb = eirpDbm + rxGainDbi - miscLossDb - totalNoiseDbm - requiredSnrDb;
+    const maxRangeKm = (lambdaM / (4 * Math.PI * 1000)) * Math.pow(10, maxFsplDb / 20);
 
     const maxDist = Math.max(50, distanceKm * 2.5);
     const pts = 160;
@@ -136,6 +138,7 @@ export const LinkBudgetTab: React.FC = () => {
       snrDb,
       linkMarginDb,
       cn0DbHz,
+      maxRangeKm,
       distArr,
       rxCurve,
       snrCurve,
@@ -160,11 +163,22 @@ export const LinkBudgetTab: React.FC = () => {
       <Plot
         hero
         title="Primary Scope: Link SNR vs. Propagation Distance & Required SNR Threshold"
-        subtitle={`d = ${distanceKm} km · fc = ${freqMhz} MHz · Active NF = ${activeNfDb.toFixed(2)} dB (${useCascadeNf ? 'Friis Cascade' : 'Manual'})`}
+        subtitle={`d = ${distanceKm} km · fc = ${freqMhz} MHz · Active NF = ${activeNfDb.toFixed(2)} dB (${useCascadeNf ? 'Friis Cascade' : 'Manual'}) · d_max = ${calc.maxRangeKm >= 10 ? calc.maxRangeKm.toFixed(1) : calc.maxRangeKm.toFixed(2)} km`}
         xLabel="Distance (km)"
         yLabel="SNR (dB)"
         xRange={[0, calc.maxDist]}
-        markers={[{ x: distanceKm, label: `d=${distanceKm}km`, color: '#D97706' }]}
+        markers={[
+          { x: distanceKm, label: `d=${distanceKm}km`, color: '#D97706' },
+          ...(calc.maxRangeKm > 0 && calc.maxRangeKm <= calc.maxDist
+            ? [
+                {
+                  x: calc.maxRangeKm,
+                  label: `d_max=${calc.maxRangeKm >= 10 ? calc.maxRangeKm.toFixed(1) : calc.maxRangeKm.toFixed(2)}km`,
+                  color: '#059669',
+                },
+              ]
+            : []),
+        ]}
         series={[
           { label: 'Link SNR (dB)', x: calc.distArr, y: calc.snrCurve, color: '#0284C7', lineWidth: 1.9 },
           {
@@ -215,7 +229,7 @@ export const LinkBudgetTab: React.FC = () => {
           label="Link Margin (vs Req)"
           measured={`${calc.linkMarginDb >= 0 ? '+' : ''}${calc.linkMarginDb.toFixed(2)}`}
           unit="dB"
-          note={calc.linkMarginDb >= 0 ? '● LINK CLOSES' : '▲ INSUFFICIENT MARGIN'}
+          note={`${calc.linkMarginDb >= 0 ? '● CLOSES' : '▲ SHORT'} · d_max = ${calc.maxRangeKm >= 10 ? calc.maxRangeKm.toFixed(1) : calc.maxRangeKm.toFixed(2)} km`}
         />
       </section>
 

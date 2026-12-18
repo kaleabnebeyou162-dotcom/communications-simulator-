@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Play } from 'lucide-react';
+import { Download, Play } from 'lucide-react';
 import {
   AUDIO_BW,
   FS,
@@ -113,7 +113,8 @@ export const FmThresholdTab: React.FC = () => {
       N_SAMPLES
     );
 
-    const ifBw = getIfNoiseBandwidthHz('fm', kf, AUDIO_BW);
+    const flatIfBw = getIfNoiseBandwidthHz('fm', kf, AUDIO_BW);
+    let activeIfBw = flatIfBw;
 
     const runCase = (useEmphasis: boolean) => {
       const modOut = modulateSignal(
@@ -129,6 +130,14 @@ export const FmThresholdTab: React.FC = () => {
         },
         AUDIO_BW
       );
+
+      let maxTx = 0;
+      for (let i = 0; i < modOut.txMessage.length; i++) {
+        const a = Math.abs(modOut.txMessage[i]);
+        if (a > maxTx) maxTx = a;
+      }
+      const ifBw = getIfNoiseBandwidthHz('fm', kf * maxTx, AUDIO_BW);
+      if (useEmphasis === emphasisOn) activeIfBw = ifBw;
 
       const chanOut = applyChannel(modOut.modulated, 0, true, snrCDb, 4049, AUDIO_BW, FS);
 
@@ -173,18 +182,21 @@ export const FmThresholdTab: React.FC = () => {
         clean: cleanOut.demodulated,
         residual,
         outSnr,
+        ifBw,
       };
     };
 
     const activeRun = runCase(emphasisOn);
     const noEmphRun = emphasisOn ? runCase(false) : activeRun;
     const withEmphRun = emphasisOn ? activeRun : runCase(true);
+    const ifBw = activeIfBw;
 
     // Pre-detection IF CNR = SNR_C * (W / B_T)
     const preDetectionCnrDb = snrCDb + 10 * Math.log10(AUDIO_BW / ifBw);
 
-    // Theoretical above-threshold Flat FM SNR_o = 3 * betaW^2 * Pm_norm * SNR_C (Pm_norm = 0.5)
-    const flatTheoryDb = 10 * Math.log10(3 * betaW * betaW * 0.5 * Math.pow(10, snrCDb / 10));
+    // Theoretical above-threshold Flat FM SNR_o = 3 * betaW^2 * Pm_norm * SNR_C
+    const normPm = signalPower(message);
+    const flatTheoryDb = 10 * Math.log10(3 * betaW * betaW * normPm * Math.pow(10, snrCDb / 10));
     const emphTheoryGainDb = computeEmphasisTheoreticalImprovementDb(AUDIO_BW, tauUs * 1e-6);
     const emphTheoryDb = flatTheoryDb + emphTheoryGainDb;
 
@@ -225,6 +237,30 @@ export const FmThresholdTab: React.FC = () => {
   const emphGainDb = sim.withEmphRun.outSnr - sim.noEmphRun.outSnr;
   const cornerFreqHz = 1 / (2 * Math.PI * tauUs * 1e-6);
 
+  const exportCsv = () => {
+    if (!sweepResult) return;
+    const rows = ['SNR_C_dB,FM_Measured_dB,FM_Theory_dB,AM_Envelope_dB'];
+    for (const pt of sweepResult.points) {
+      rows.push(
+        [
+          pt.snrCDb.toFixed(2),
+          pt.fmMeasuredDb.toFixed(3),
+          pt.fmTheoryDb.toFixed(3),
+          pt.amMeasuredDb.toFixed(3),
+        ].join(',')
+      );
+    }
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `commlab_fm_threshold_beta${betaW.toFixed(2)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="flex flex-col gap-5">
       {/* 1. HERO SCOPE: FM THRESHOLD CURVE + AM COMPARISON */}
@@ -234,15 +270,27 @@ export const FmThresholdTab: React.FC = () => {
             Deviation Ratio β_W = Δf / W = {betaW.toFixed(2)} (Δf = {(betaW * 5).toFixed(1)} kHz) ·
             Threshold Knee ≈ {sweepResult ? `${sweepResult.thresholdBoundarySnrCDb.toFixed(1)} dB SNR_C` : '—'}
           </div>
-          <button
-            type="button"
-            disabled={isSweeping}
-            onClick={() => triggerSweep()}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded bg-[#0284C7] text-white text-xs font-semibold hover:bg-[#0369A1] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>{isSweeping ? `Sweeping ${sweepProgress}%` : 'Run Threshold Sweep'}</span>
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={isSweeping}
+              onClick={() => triggerSweep()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1 rounded bg-[#0284C7] text-white text-xs font-semibold hover:bg-[#0369A1] disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>{isSweeping ? `Sweeping ${sweepProgress}%` : 'Run Threshold Sweep'}</span>
+            </button>
+            {sweepResult && (
+              <button
+                type="button"
+                onClick={exportCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {isSweeping && (
@@ -330,7 +378,7 @@ export const FmThresholdTab: React.FC = () => {
           measured={sim.preDetectionCnrDb.toFixed(2)}
           unit="dB"
           bandwidth={`B_T=${(sim.ifBw / 1000).toFixed(1)}k`}
-          theory={belowThreshold ? '< 10.0 dB (Click Regime)' : '≥ 10.0 dB (Linear)'}
+          note={belowThreshold ? '< 10 dB (Click Regime)' : '≥ 10 dB (Linear Above-Thresh.)'}
         />
         <ReadoutCard
           label="Output SNR (Flat FM)"
@@ -351,7 +399,8 @@ export const FmThresholdTab: React.FC = () => {
           measured={`${emphGainDb >= 0 ? '+' : ''}${emphGainDb.toFixed(2)}`}
           unit="dB"
           bandwidth={`f₁=${(cornerFreqHz / 1000).toFixed(2)}k`}
-          theory={`+${sim.emphTheoryGainDb.toFixed(2)} dB`}
+          theory={belowThreshold ? `+${sim.emphTheoryGainDb.toFixed(2)} dB (above thresh.)` : `+${sim.emphTheoryGainDb.toFixed(2)} dB`}
+          note={belowThreshold ? 'Click regime active' : undefined}
         />
         <ReadoutCard
           label="Measured Threshold Knee"

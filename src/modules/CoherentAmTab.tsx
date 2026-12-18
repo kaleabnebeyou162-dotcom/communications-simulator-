@@ -235,6 +235,12 @@ export const CoherentAmTab: React.FC = () => {
 
   return (
     <div className="flex flex-col gap-5">
+      {activeScheme === 'am' && localSim.amIndexMu > 1.0001 && (
+        <div className="px-4 py-2 rounded-md border border-sky-200 bg-sky-50 text-sky-900 text-xs">
+          <span className="font-semibold">Overmodulated AM (μ = {localSim.amIndexMu.toFixed(2)} &gt; 1):</span>{' '}
+          Coherent (synchronous) detection preserves polarity and recovers m(t) cleanly without envelope distortion.
+        </div>
+      )}
       {/* 1. HERO SCOPE */}
       <Plot
         hero
@@ -278,11 +284,23 @@ export const CoherentAmTab: React.FC = () => {
           label="Normalized Corr. ρ(y, m)"
           measured={localSim.corr.toFixed(3)}
           theory={
-            params.freqErrorHz === 0
-              ? `${localSim.cosPhi.toFixed(3)} (cos Δφ)`
-              : undefined
+            params.freqErrorHz !== 0
+              ? undefined
+              : activeScheme === 'ssb_usb' || activeScheme === 'ssb_lsb'
+                ? `${localSim.cosPhi.toFixed(3)} (cos Δφ)`
+                : Math.abs(localSim.cosPhi) < 1e-4
+                  ? undefined
+                  : `${(localSim.cosPhi >= 0 ? 1 : -1).toFixed(3)} (sgn cos Δφ)`
           }
-          note={params.freqErrorHz !== 0 ? 'Beating at Δf' : 'Relative to m(t)'}
+          note={
+            params.freqErrorHz !== 0
+              ? 'Beating at Δf'
+              : activeScheme !== 'ssb_usb' &&
+                  activeScheme !== 'ssb_lsb' &&
+                  Math.abs(localSim.cosPhi) < 1e-4
+                ? 'Quadrature null (0 output)'
+                : 'Relative to m(t)'
+          }
         />
         <ReadoutCard
           label="AM Index (μ = ka·Am)"

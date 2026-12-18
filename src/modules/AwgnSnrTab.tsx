@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, Play } from 'lucide-react';
+import { AlertTriangle, Download, Play } from 'lucide-react';
 import { AUDIO_BW, FS, computeSpectrum } from '../dsp';
 import { useSimulation } from '../state/SimulationContext';
 import { Plot } from '../components/Plot';
@@ -76,6 +76,47 @@ export const AwgnSnrTab: React.FC = () => {
       schemes: selectedSchemes,
     };
     workerRef.current.postMessage(req);
+  };
+
+  const exportSweepCsv = () => {
+    if (!sweepData) return;
+    const schemes = (Object.keys(sweepData.schemes) as SnrSweepScheme[]).filter(
+      (s) => sweepData.schemes[s].length > 0
+    );
+    const headers = ['SNR_C_dB'];
+    for (const s of schemes) {
+      headers.push(
+        `${s}_out_meas_dB`,
+        `${s}_out_theory_dB`,
+        `${s}_imp_meas_dB`,
+        `${s}_imp_theory_dB`
+      );
+    }
+    const rows = [headers.join(',')];
+    for (let i = 0; i < sweepData.snrPoints.length; i++) {
+      const vals: string[] = [sweepData.snrPoints[i].toFixed(2)];
+      for (const s of schemes) {
+        const pt = sweepData.schemes[s][i];
+        vals.push(
+          pt ? pt.outputSnrDb.toFixed(3) : '',
+          pt && pt.theoreticalOutputSnrDb !== null ? pt.theoreticalOutputSnrDb.toFixed(3) : '',
+          pt ? pt.snrImprovementDb.toFixed(3) : '',
+          pt && pt.theoreticalSnrImprovementDb !== null
+            ? pt.theoreticalSnrImprovementDb.toFixed(3)
+            : ''
+        );
+      }
+      rows.push(vals.join(','));
+    }
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'commlab_snr_sweep.csv';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   };
 
   const toggleScheme = (scheme: SnrSweepScheme) => {
@@ -361,6 +402,17 @@ export const AwgnSnrTab: React.FC = () => {
               <Play className="w-3.5 h-3.5" />
               <span>{isSweeping ? `Sweeping ${sweepProgress}%` : 'Run Sweep'}</span>
             </button>
+
+            {sweepData && (
+              <button
+                type="button"
+                onClick={exportSweepCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded border border-slate-300 bg-white text-slate-700 text-xs font-medium hover:bg-slate-50 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export CSV</span>
+              </button>
+            )}
           </div>
         </div>
 
